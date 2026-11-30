@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>苍龙智能体</title>
+  <link rel="stylesheet" href="/app.css" />
+  <script>
+    try {
+      if ((localStorage.getItem("canglong-theme") || "dark") !== "dark") {
+        document.documentElement.classList.remove("dark");
+      }
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <div id="layout" class="hidden">
+    <aside id="sidebar"></aside>
+    <div id="frame">
+      <header id="navbar"></header>
+      <div id="tags"></div>
+      <main id="content"></main>
+    </div>
+  </div>
+  <div id="modal" class="hidden"></div>
+  <div id="toast" class="hidden"></div>
+  <div id="login" class="login-screen">
+    <form id="login-form" class="dialog">
+      <div class="mark">苍</div>
+      <h2>苍龙智能体</h2>
+      <p class="muted small">登录后按角色和属性访问审计任务</p>
+      <div class="form">
+        <label>用户名<input name="username" type="text" autocomplete="username" required /></label>
+        <label>口令<input name="password" type="password" autocomplete="current-password" required /></label>
+        <p id="login-error" class="login-error"></p>
+        <button class="btn" type="submit">登录</button>
+      </div>
+    </form>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

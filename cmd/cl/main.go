@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/canglong/canglong/internal/agents"
+	"github.com/canglong/canglong/internal/api"
+	"github.com/canglong/canglong/internal/auth"
+	"github.com/canglong/canglong/internal/model"
+	"github.com/canglong/canglong/internal/reason"
+	"github.com/canglong/canglong/internal/store"
+	"github.com/canglong/canglong/internal/version"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "serve":
+		os.Exit(cmdServe(os.Args[2:]))
+	case "audit":
+		os.Exit(cmdAudit(os.Args[2:]))
+	case "version", "-v", "--version":
+		fmt.Printf("%s %s\n%s\n", version.Product, version.Version, version.Tagline)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `%s %s
+%s
+
+用法:
+  cl serve  [--addr 127.0.0.1:8787] [--data data]
+  cl audit  --path <目录或文件> [--name 名称] [--budget 180] [--tests] [--gosec] [--vulncheck=false] [--data data]
+  cl version
+
+模型说明是可选的。设置 CANGLONG_LLM_BASE_URL、CANGLONG_LLM_API_KEY、CANGLONG_LLM_MODEL 后，
+只会为已确认发现补一段修复叙述，不会改变裁决，也不会执行利用。
+`, version.Product, version.Version, version.Tagline)
+}
+
+func cmdServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:8787", "监听地址")
+	data := fs.String("data", "data", "数据目录")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	st, err := store.Open(*data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	users, err := auth.Open(filepath.Join(*data, "auth.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	created, password, err := users.Bootstrap(os.Getenv("CANGLONG_ADMIN_PASSWORD"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if created && password != "" {
+		fmt.Printf("已创建管理员 admin，初始口令：%s\n", password)
+		_ = os.WriteFile(filepath.Join(*data, "initial-admin.txt"), []byte(password+"\n"), 0o600)
+	}
+	llm, modelName := reasonerFromEnv()
+	srv := api.New(st, users, llm, modelName, api.SamplePath())
+	fmt.Printf("%s %s 正在监听 http://%s\n", version.Product, version.Version, *addr)
+	if err := srv.Listen(*addr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func cmdAudit(args []string) int {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	path := fs.String("path", "", "目标路径")
+	name := fs.String("name", "", "任务名称")
+	budget := fs.Int("budget", 180, "预算秒数")
+	tests := fs.Bool("tests", false, "包含 _test.go")
+	gosec := fs.Bool("gosec", false, "把 gosec 结果作为外部假设")
+	vuln := fs.Bool("vulncheck", true, "运行 govulncheck")
+	data := fs.String("data", "data", "数据目录")
+	asJSON := fs.Bool("json", false, "输出完整 JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *path == "" {
+		fmt.Fprintln(os.Stderr, "请通过 --path 指定目标")
+		return 2
+	}
+	st, err := store.Open(*data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	llm, _ := reasonerFromEnv()
+	res, err := agents.Run(context.Background(), agents.Request{
+		Name: *name, Target: *path, Budget: time.Duration(*budget) * time.Second,
+		IncludeTests: *tests, EnableGosec: *gosec, EnableVulncheck: *vuln, Reasoner: llm,
+	}, func(snap *model.Result) {
+		fmt.Fprintf(os.Stderr, "\r阶段 %-12s", snap.Engagement.Stage)
+	})
+	fmt.Fprintln(os.Stderr)
+	if res != nil {
+		st.Save(res)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return 0
+	}
+	printText(res)
+	fmt.Printf("\n快照已写入 %s\n", filepath.Join(*data, "engagements", res.Engagement.ID+".json"))
+	return 0
+}
+
+func printText(res *model.Result) {
+	fmt.Printf("%s %s\n目标  %s\n文件 %d  函数 %d  调用 %d\n假设 %d  确认 %d  待复核 %d  驳回 %d  精确率 %.1f%%\n\n",
+		version.Product, version.Version, res.Engagement.Target,
+		res.Summary.Files, res.Summary.Funcs, res.Summary.Calls,
+		res.Stats.Hypotheses, res.Stats.Confirmed, res.Stats.Likely, res.Stats.Rejected, res.Stats.Precision*100)
+	if len(res.Findings) == 0 {
+		fmt.Println("没有升级为发现的假设。")
+		return
+	}
+	for _, f := range res.Findings {
+		mark := "待复核"
+		if f.Status == "confirmed" {
+			mark = "已确认"
+		}
+		fmt.Printf("[%s] %-4s %-6s %s:%d %s\n    %s\n    修复: %s\n",
+			mark, sev(f.Severity), f.RuleID, f.File, f.Line, f.Title, f.Evidence, f.Remediation)
+	}
+}
+
+func sev(s string) string {
+	switch s {
+	case "critical":
+		return "严重"
+	case "high":
+		return "高"
+	case "medium":
+		return "中"
+	case "low":
+		return "低"
+	default:
+		return "信息"
+	}
+}
+
+func reasonerFromEnv() (reason.Reasoner, string) {
+	base := os.Getenv("CANGLONG_LLM_BASE_URL")
+	if base == "" {
+		return nil, ""
+	}
+	modelName := os.Getenv("CANGLONG_LLM_MODEL")
+	if modelName == "" {
+		modelName = "gpt-4o-mini"
+	}
+	slog.Info("已启用模型叙述", "model", modelName)
+	return reason.OpenAI{BaseURL: base, APIKey: os.Getenv("CANGLONG_LLM_API_KEY"), Model: modelName}, modelName
+}
