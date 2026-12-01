@@ -3,10 +3,14 @@ package verify
 
 import (
 	"fmt"
+	"strings"
+
 	"github.com/canglong/canglong/internal/facts"
 	"github.com/canglong/canglong/internal/model"
 )
 
+// Verify 重放假设指向的调用或标记，重新检查常量参数、清理函数、污点和入口可达性。
+// 启发式规则最多只能得到待复核，外部工具的结论也不会直接升级为确认。
 func Verify(p *facts.Program, h model.Hypothesis) model.Verdict {
 	v := model.Verdict{
 		HypothesisID: h.ID,
@@ -16,18 +20,60 @@ func Verify(p *facts.Program, h model.Hypothesis) model.Verdict {
 	switch h.Kind {
 	case "supply":
 		v.Status = "confirmed"
+		v.Confidence = "high"
 		v.Reachable = true
 		v.Trace = []string{"govulncheck 的调用图结果是确定性事实，允许升级为发现"}
 		return v
 	case "external":
 		v.Status = "likely"
+		v.Confidence = "low"
 		v.Trace = []string{"外部静态扫描只构成假设，未经过本系统的污点或结构复核，不能升级为确认"}
 		return v
+	case "heuristic":
+		return heuristic(p, h, v)
 	case "structural":
 		return structural(p, h, v)
 	default:
 		return taint(p, h, v)
 	}
+}
+
+func heuristic(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict {
+	call := p.FindCall(h.File, h.Line, h.Sink, h.FuncID)
+	if call == nil {
+		v.Status = "rejected"
+		v.Confidence = "high"
+		v.Trace = []string{"未能在同一位置复现该调用，驳回"}
+		return v
+	}
+	args := selected(call, h.ArgIndexes)
+	if len(args) == 0 {
+		v.Status = "blocked"
+		v.Confidence = "low"
+		v.Trace = []string{"汇点参数索引越界，无法裁决"}
+		return v
+	}
+	if allConst(args) {
+		v.Status = "rejected"
+		v.Confidence = "high"
+		v.Trace = []string{"汇点参数全部为常量，启发式条件不成立，驳回"}
+		return v
+	}
+	v.Reachable, _ = reachable(p, h.FuncID)
+	v.Status = "likely"
+	v.Confidence = "low"
+	v.Trace = []string{"启发式规则只给出待验证方向：调用点存在且参数非常量，但没有证明它来自外部输入"}
+	if hotArgs(args) {
+		v.Trace = append(v.Trace, "参数带有外部输入污点，但启发式规则不单独升级为确认")
+	}
+	if s := firstSanitizer(args); s != "" {
+		v.Sanitized = true
+		v.Trace = append(v.Trace, "参数经过清理函数 "+s+"，仍需人工确认覆盖是否完整")
+	}
+	if h.Evidence != "" {
+		v.Trace = append(v.Trace, "证据: "+h.Evidence)
+	}
+	return v
 }
 
 func structural(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict {
@@ -41,6 +87,7 @@ func structural(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Ver
 		}
 		if !found {
 			v.Status = "rejected"
+			v.Confidence = "high"
 			v.Trace = []string{"重新检查后未再找到该硬编码字面量，驳回"}
 			return v
 		}
@@ -48,9 +95,11 @@ func structural(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Ver
 		v.Reachable = h.FuncID == "" || ok
 		if v.Reachable {
 			v.Status = "confirmed"
+			v.Confidence = "high"
 			v.Trace = []string{"字面量仍在源码中，且位于包级作用域或可达函数内"}
 		} else {
 			v.Status = "likely"
+			v.Confidence = "medium"
 			v.Trace = []string{"字面量存在，但所在函数从入口不可达，降为待复核"}
 		}
 		return v
@@ -58,6 +107,7 @@ func structural(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Ver
 	if h.Sink == "tls-skip" || h.Sink == "perm-world" || h.Sink == "server-timeout" {
 		if !hasMarker(p, h) {
 			v.Status = "rejected"
+			v.Confidence = "high"
 			v.Trace = []string{"结构标记无法复现，驳回"}
 			return v
 		}
@@ -66,8 +116,13 @@ func structural(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Ver
 	call := p.FindCall(h.File, h.Line, h.Sink, h.FuncID)
 	if call == nil {
 		v.Status = "rejected"
+		v.Confidence = "high"
 		v.Trace = []string{"未能在同一位置复现该调用，驳回"}
 		return v
+	}
+	if h.RuleID == "CL009" && call.PkgPath == "net/http" {
+		// 裸调 ListenAndServe 本身没有超时配置的位置可复查。
+		return reachVerdict(p, h, v, "调用仍然存在且未使用 http.Server 显式配置超时")
 	}
 	return reachVerdict(p, h, v, "调用仍然存在")
 }
@@ -76,33 +131,53 @@ func taint(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict 
 	call := p.FindCall(h.File, h.Line, h.Sink, h.FuncID)
 	if call == nil {
 		v.Status = "blocked"
+		v.Confidence = "low"
 		v.Trace = []string{"验证器找不到假设指向的调用"}
 		return v
 	}
 	args := selected(call, h.ArgIndexes)
 	if len(args) == 0 {
 		v.Status = "blocked"
+		v.Confidence = "low"
 		v.Trace = []string{"汇点参数索引越界，无法裁决"}
 		return v
 	}
 	if allConst(args) {
 		v.Status = "rejected"
+		v.Confidence = "high"
 		v.Reachable, _ = reachable(p, h.FuncID)
 		v.Trace = []string{"汇点参数全部为常量，数据流条件不可满足，驳回"}
 		return v
 	}
 	ok, fn := reachable(p, h.FuncID)
 	v.Reachable = ok
+
 	hot := false
+	uncovered := false
+	var sanitizers []string
 	for _, a := range args {
-		if a.Tainted || a.Kind == "source" {
-			hot = true
-			break
+		if !(a.Tainted || a.Kind == "source") {
+			continue
+		}
+		hot = true
+		if s := sanitizerCovers(h.RuleID, a.Sanitizer); s != "" {
+			sanitizers = append(sanitizers, s)
+		} else {
+			uncovered = true
 		}
 	}
+	if hot && !uncovered && len(sanitizers) > 0 {
+		v.Status = "rejected"
+		v.Confidence = "high"
+		v.Sanitized = true
+		v.Trace = []string{"汇点参数经过 " + strings.Join(unique(sanitizers), "、") + " 清理，数据流条件不满足，驳回"}
+		return v
+	}
+
 	switch {
 	case hot && ok:
 		v.Status = "confirmed"
+		v.Confidence = "high"
 		who := "入口"
 		if fn != nil && fn.Handler {
 			who = "HTTP 处理函数"
@@ -110,10 +185,16 @@ func taint(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict 
 		v.Trace = []string{fmt.Sprintf("参数携带外部输入污点，且函数可从%s到达", who)}
 	case hot && !ok:
 		v.Status = "likely"
+		v.Confidence = "medium"
 		v.Trace = []string{"参数带有污点，但函数从 main、init 或 HTTP 入口不可达，降为待复核"}
 	default:
 		v.Status = "likely"
+		v.Confidence = "low"
 		v.Trace = []string{"参数不是常量，但没有证明它来自外部输入，保留为待复核"}
+	}
+	if len(sanitizers) > 0 {
+		v.Sanitized = true
+		v.Trace = append(v.Trace, "部分参数经过 "+strings.Join(unique(sanitizers), "、")+" 清理，但仍有未清理的污点参数")
 	}
 	if h.Evidence != "" {
 		v.Trace = append(v.Trace, "证据: "+h.Evidence)
@@ -126,9 +207,11 @@ func reachVerdict(p *facts.Program, h model.Hypothesis, v model.Verdict, reason 
 	v.Reachable = h.FuncID == "" || ok
 	if v.Reachable {
 		v.Status = "confirmed"
+		v.Confidence = "high"
 		v.Trace = []string{reason + "，所在函数可达"}
 	} else {
 		v.Status = "likely"
+		v.Confidence = "medium"
 		v.Trace = []string{reason + "，但所在函数从入口不可达，降为待复核"}
 	}
 	if h.Evidence != "" {
@@ -171,4 +254,58 @@ func allConst(args []facts.Arg) bool {
 		}
 	}
 	return true
+}
+
+func hotArgs(args []facts.Arg) bool {
+	for _, a := range args {
+		if a.Tainted || a.Kind == "source" {
+			return true
+		}
+	}
+	return false
+}
+
+func firstSanitizer(args []facts.Arg) string {
+	for _, a := range args {
+		if a.Sanitizer != "" {
+			return a.Sanitizer
+		}
+	}
+	return ""
+}
+
+// sanitizerCovers 判断一个清理函数是否覆盖该规则的数据流。清理是有类别的：
+// 数值解析挡字符串注入和路径拼接，filepath.Base 挡目录穿越，
+// HTML 转义挡输出注入。跨类别的清理不构成安全证明。
+func sanitizerCovers(ruleID, sanitizer string) string {
+	if sanitizer == "" {
+		return ""
+	}
+	if sanitizer == "strconv" {
+		return sanitizer
+	}
+	switch ruleID {
+	case "CL007", "CL012":
+		if sanitizer == "filepath.Base" {
+			return sanitizer
+		}
+	case "CL013":
+		if sanitizer == "html.EscapeString" {
+			return sanitizer
+		}
+	}
+	return ""
+}
+
+func unique(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }

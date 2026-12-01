@@ -97,7 +97,8 @@ func (s *Store) List() []model.Summary {
 			ID: res.Engagement.ID, Name: res.Engagement.Name, Target: res.Engagement.Target,
 			Status: res.Engagement.Status, Stage: res.Engagement.Stage, UpdatedAt: res.Engagement.UpdatedAt,
 			Confirmed: res.Stats.Confirmed, Likely: res.Stats.Likely, Rejected: res.Stats.Rejected,
-			Findings: res.Stats.Findings, Precision: res.Stats.Precision, DurationMS: res.Stats.DurationMS,
+			Findings: res.Stats.Findings, Rounds: res.Stats.Rounds, Uncovered: res.Stats.Uncovered,
+			Precision: res.Stats.Precision, DurationMS: res.Stats.DurationMS,
 			OwnerID: res.Engagement.OwnerID, Owner: res.Engagement.Owner, Team: res.Engagement.Team,
 		})
 	}

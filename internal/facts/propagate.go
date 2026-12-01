@@ -1,46 +1,125 @@
 package facts
 
-// propagate 在函数内做不动点污点传播，并沿同包直接调用传递一层参数污点。
-// 验证器只相信这里写下的 Tainted 标记，不相信规则文本里的“看起来像”。
+import "strings"
+
+// propagate 在函数内做不动点污点传播，并沿同包调用传递参数与返回值污点。
+// 验证器只相信这里写下的 Tainted/Sanitized 标记，不相信规则文本里的“看起来像”。
 func propagate(p *Program) {
 	tainted := map[string]map[string]bool{}
+	sanitized := map[string]map[string]string{}
+	dirty := map[string]map[string]bool{}
+	returnsTainted := map[string]bool{}
+	returnsSanitized := map[string]string{}
+	returnsDirty := map[string]bool{}
 	for i := range p.Funcs {
 		fn := &p.Funcs[i]
-		set := map[string]bool{}
+		tainted[fn.ID] = map[string]bool{}
+		sanitized[fn.ID] = map[string]string{}
+		dirty[fn.ID] = map[string]bool{}
 		for _, prm := range fn.Params {
 			if prm.Source && prm.Name != "" {
-				set[prm.Name] = true
+				tainted[fn.ID][prm.Name] = true
 			}
 		}
-		tainted[fn.ID] = set
 	}
 	flows := map[string][]Flow{}
 	for _, fl := range p.Flows {
 		flows[fl.FuncID] = append(flows[fl.FuncID], fl)
 	}
-	for iter := 0; iter < 8; iter++ {
+	returns := map[string][]Return{}
+	for _, ret := range p.Returns {
+		returns[ret.FuncID] = append(returns[ret.FuncID], ret)
+	}
+
+	mark := func(m map[string]map[string]bool, id, name string) bool {
+		if name == "" {
+			return false
+		}
+		if m[id] == nil {
+			m[id] = map[string]bool{}
+		}
+		if m[id][name] {
+			return false
+		}
+		m[id][name] = true
+		return true
+	}
+	setSan := func(id, name, kind string) bool {
+		if name == "" || kind == "" {
+			return false
+		}
+		if sanitized[id] == nil {
+			sanitized[id] = map[string]string{}
+		}
+		if sanitized[id][name] == kind {
+			return false
+		}
+		sanitized[id][name] = kind
+		return true
+	}
+
+	for iter := 0; iter < 12; iter++ {
 		changed := false
 		for i := range p.Funcs {
 			fn := &p.Funcs[i]
-			set := tainted[fn.ID]
 			for _, fl := range flows[fn.ID] {
-				if !fl.Source && !anyIdent(fl.RhsIdents, set) {
+				carries := fl.Source || anyIdent(fl.RhsIdents, tainted[fn.ID])
+				san := fl.Sanitizer
+				if fl.CallLocal != "" || (fl.CallRecv != "" && fl.CallSel != "") {
+					if callee := p.Callee(fn.Pkg, fl.CallLocal, fl.CallRecv, fl.CallSel); callee != nil {
+						if returnsTainted[callee.ID] {
+							carries = true
+						}
+						if san == "" {
+							san = returnsSanitized[callee.ID]
+						}
+					}
+				}
+				if !carries {
 					continue
 				}
 				for _, lhs := range fl.Lhs {
-					if lhs != "" && !set[lhs] {
-						set[lhs] = true
+					changed = mark(tainted, fn.ID, lhs) || changed
+					if san != "" {
+						changed = setSan(fn.ID, lhs, san) || changed
+					} else {
+						changed = mark(dirty, fn.ID, lhs) || changed
+					}
+				}
+			}
+			for _, ret := range returns[fn.ID] {
+				carries := ret.Source || anyIdent(ret.Idents, tainted[fn.ID])
+				san := ret.Sanitizer
+				if ret.CallLocal != "" || (ret.CallRecv != "" && ret.CallSel != "") {
+					if callee := p.Callee(fn.Pkg, ret.CallLocal, ret.CallRecv, ret.CallSel); callee != nil {
+						if returnsTainted[callee.ID] {
+							carries = true
+						}
+						if san == "" {
+							san = returnsSanitized[callee.ID]
+						}
+					}
+				}
+				if !carries {
+					continue
+				}
+				if !returnsTainted[fn.ID] {
+					returnsTainted[fn.ID] = true
+					changed = true
+				}
+				if san != "" {
+					if returnsSanitized[fn.ID] == "" {
+						returnsSanitized[fn.ID] = san
 						changed = true
 					}
+				} else {
+					returnsDirty[fn.ID] = true
 				}
 			}
 		}
 		for i := range p.Calls {
 			c := &p.Calls[i]
-			if c.LocalCallee == "" {
-				continue
-			}
-			callee := p.Lookup(c.Pkg, c.LocalCallee)
+			callee := p.Callee(c.Pkg, c.LocalCallee, c.Recv, c.Sel)
 			if callee == nil {
 				continue
 			}
@@ -48,25 +127,43 @@ func propagate(p *Program) {
 				if arg.Index < 0 || arg.Index >= len(callee.Params) {
 					continue
 				}
-				if !argCarries(c.FuncID, arg, tainted) {
-					continue
-				}
 				name := callee.Params[arg.Index].Name
-				if name == "" || tainted[callee.ID][name] {
+				if name == "" {
 					continue
 				}
-				tainted[callee.ID][name] = true
-				changed = true
+				carries := argCarries(c.FuncID, arg, tainted)
+				if carries {
+					changed = mark(tainted, callee.ID, name) || changed
+				}
+				if s := argSanitizer(c.FuncID, arg, sanitized, dirty); s != "" {
+					changed = setSan(callee.ID, name, s) || changed
+				} else if carries {
+					changed = mark(dirty, callee.ID, name) || changed
+				}
 			}
 		}
 		if !changed {
 			break
 		}
 	}
+	for id := range returnsSanitized {
+		if returnsDirty[id] {
+			delete(returnsSanitized, id)
+		}
+	}
+	for i := range p.Funcs {
+		p.Funcs[i].ReturnsTainted = returnsTainted[p.Funcs[i].ID]
+	}
 	for i := range p.Calls {
 		c := &p.Calls[i]
 		for j := range c.Args {
 			c.Args[j].Tainted = argCarries(c.FuncID, c.Args[j], tainted)
+			if s := argSanitizer(c.FuncID, c.Args[j], sanitized, dirty); s != "" {
+				c.Args[j].Sanitized = true
+				if c.Args[j].Sanitizer == "" {
+					c.Args[j].Sanitizer = s
+				}
+			}
 		}
 	}
 }
@@ -79,6 +176,26 @@ func argCarries(funcID string, arg Arg, tainted map[string]map[string]bool) bool
 		return true
 	}
 	return anyIdent(arg.Idents, tainted[funcID])
+}
+
+// argSanitizer 返回能覆盖该参数的强清理函数。一个表达式里只要还有未清理的
+// 变量，就不把它当作已清理，避免把真实污点误判成安全。
+func argSanitizer(funcID string, arg Arg, sanitized map[string]map[string]string, dirty map[string]map[string]bool) string {
+	if arg.Const {
+		return ""
+	}
+	if arg.Sanitizer != "" {
+		return arg.Sanitizer
+	}
+	if anyIdent(arg.Idents, dirty[funcID]) {
+		return ""
+	}
+	for _, id := range arg.Idents {
+		if s := sanitized[funcID][id]; s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func anyIdent(ids []string, set map[string]bool) bool {
@@ -123,23 +240,37 @@ func markReachable(p *Program) {
 				continue
 			}
 			for _, arg := range c.Args {
-				if arg.Kind != "ident" || len(arg.Idents) != 1 {
+				if len(arg.Idents) == 0 {
 					continue
 				}
-				for _, id := range index[caller.Pkg+"\x00"+arg.Idents[0]] {
+				// 跳过匿名函数体，避免把闭包里的普通标识符当成处理器。
+				if strings.Contains(arg.Text, "func(") || strings.Contains(arg.Text, "{") {
+					continue
+				}
+				// 路由处理器既可能是包级函数，也可能是方法值（h.List）。
+				name := arg.Idents[len(arg.Idents)-1]
+				for _, id := range index[caller.Pkg+"\x00"+name] {
 					add(id)
 				}
+				if callee := p.LookupMethod(caller.Pkg, "", name); callee != nil {
+					add(callee.ID)
+				}
 			}
-		}
-		if c.LocalCallee == "" {
-			continue
 		}
 		caller := byID[c.FuncID]
 		if caller == nil {
 			continue
 		}
-		for _, id := range index[caller.Pkg+"\x00"+c.LocalCallee] {
-			adj[c.FuncID] = append(adj[c.FuncID], id)
+		if c.LocalCallee != "" {
+			for _, id := range index[caller.Pkg+"\x00"+c.LocalCallee] {
+				adj[c.FuncID] = append(adj[c.FuncID], id)
+			}
+			continue
+		}
+		if c.PkgPath == "" && c.Recv != "" {
+			if callee := p.LookupMethod(caller.Pkg, c.Recv, c.Sel); callee != nil {
+				adj[c.FuncID] = append(adj[c.FuncID], callee.ID)
+			}
 		}
 	}
 	seen := map[string]bool{}

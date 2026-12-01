@@ -30,11 +30,12 @@ type Server struct {
 	Reasoner reason.Reasoner
 	Model    string
 	Sample   string
+	Triage   bool
 	mux      *http.ServeMux
 }
 
-func New(st *store.Store, users *auth.Directory, r reason.Reasoner, modelName, sample string) *Server {
-	s := &Server{Store: st, Auth: users, Reasoner: r, Model: modelName, Sample: sample, mux: http.NewServeMux()}
+func New(st *store.Store, users *auth.Directory, r reason.Reasoner, modelName, sample string, triage bool) *Server {
+	s := &Server{Store: st, Auth: users, Reasoner: r, Model: modelName, Sample: sample, Triage: triage, mux: http.NewServeMux()}
 	s.routes()
 	return s
 }
@@ -97,6 +98,7 @@ func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
 		"tagline": version.Tagline,
 		"llm":     s.Reasoner != nil,
 		"model":   s.Model,
+		"triage":  s.Triage,
 		"sample":  s.Sample,
 	})
 }
@@ -120,9 +122,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		Name            string `json:"name"`
 		Target          string `json:"target"`
 		BudgetSeconds   int    `json:"budget_seconds"`
+		MaxRounds       int    `json:"max_rounds"`
 		IncludeTests    bool   `json:"include_tests"`
 		EnableGosec     bool   `json:"enable_gosec"`
 		EnableVulncheck *bool  `json:"enable_vulncheck"`
+		EnableTriage    *bool  `json:"enable_triage"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -140,9 +144,23 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if budget > 3600 {
 		budget = 3600
 	}
+	rounds := body.MaxRounds
+	if rounds <= 0 {
+		rounds = 3
+	}
+	if rounds > 8 {
+		rounds = 8
+	}
 	vuln := true
 	if body.EnableVulncheck != nil {
 		vuln = *body.EnableVulncheck
+	}
+	triage := s.Triage
+	if body.EnableTriage != nil {
+		triage = *body.EnableTriage
+	}
+	if triage && s.Reasoner == nil {
+		triage = false
 	}
 	user, _ := auth.PrincipalFrom(r.Context())
 	if !s.allow(w, r, auth.PermEngagementCreate, model.Engagement{Target: target}, "") {
@@ -157,15 +175,17 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	s.Store.Save(&model.Result{Engagement: model.Engagement{
 		ID: id, Name: name, Target: target, Status: "running", Stage: "queued",
 		CreatedAt: now, UpdatedAt: now, OwnerID: user.ID, Owner: user.Username, Team: user.Team,
-		Options: model.Options{BudgetSeconds: budget, IncludeTests: body.IncludeTests, EnableGosec: body.EnableGosec, EnableVulncheck: vuln},
+		Options: model.Options{BudgetSeconds: budget, MaxRounds: rounds, IncludeTests: body.IncludeTests, EnableGosec: body.EnableGosec, EnableVulncheck: vuln, EnableTriage: triage},
 	}})
 	go func() {
 		_, err := agents.Run(context.Background(), agents.Request{
 			ID: id, Name: name, Target: target,
 			Budget:          time.Duration(budget) * time.Second,
+			MaxRounds:       rounds,
 			IncludeTests:    body.IncludeTests,
 			EnableGosec:     body.EnableGosec,
 			EnableVulncheck: vuln,
+			EnableTriage:    triage,
 			Reasoner:        s.Reasoner,
 		}, s.Store.Save)
 		if err != nil {

@@ -45,7 +45,7 @@ func usage() {
 
 用法:
   cl serve  [--addr 127.0.0.1:8787] [--data data]
-  cl audit  --path <目录或文件> [--name 名称] [--budget 180] [--tests] [--gosec] [--vulncheck=false] [--data data]
+  cl audit  --path <目录或文件> [--name 名称] [--budget 180] [--rounds 3] [--tests] [--gosec] [--vulncheck=false] [--triage] [--data data]
   cl version
 
 模型说明是可选的。设置 CANGLONG_LLM_BASE_URL、CANGLONG_LLM_API_KEY、CANGLONG_LLM_MODEL 后，
@@ -80,7 +80,8 @@ func cmdServe(args []string) int {
 		_ = os.WriteFile(filepath.Join(*data, "initial-admin.txt"), []byte(password+"\n"), 0o600)
 	}
 	llm, modelName := reasonerFromEnv()
-	srv := api.New(st, users, llm, modelName, api.SamplePath())
+	triage := os.Getenv("CANGLONG_LLM_TRIAGE") == "1"
+	srv := api.New(st, users, llm, modelName, api.SamplePath(), triage)
 	fmt.Printf("%s %s 正在监听 http://%s\n", version.Product, version.Version, *addr)
 	if err := srv.Listen(*addr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -94,9 +95,11 @@ func cmdAudit(args []string) int {
 	path := fs.String("path", "", "目标路径")
 	name := fs.String("name", "", "任务名称")
 	budget := fs.Int("budget", 180, "预算秒数")
+	rounds := fs.Int("rounds", 3, "编排轮次上限")
 	tests := fs.Bool("tests", false, "包含 _test.go")
 	gosec := fs.Bool("gosec", false, "把 gosec 结果作为外部假设")
 	vuln := fs.Bool("vulncheck", true, "运行 govulncheck")
+	triage := fs.Bool("triage", os.Getenv("CANGLONG_LLM_TRIAGE") == "1", "模型复核对（只给意见，不改裁决）")
 	data := fs.String("data", "data", "数据目录")
 	asJSON := fs.Bool("json", false, "输出完整 JSON")
 	if err := fs.Parse(args); err != nil {
@@ -114,7 +117,8 @@ func cmdAudit(args []string) int {
 	llm, _ := reasonerFromEnv()
 	res, err := agents.Run(context.Background(), agents.Request{
 		Name: *name, Target: *path, Budget: time.Duration(*budget) * time.Second,
-		IncludeTests: *tests, EnableGosec: *gosec, EnableVulncheck: *vuln, Reasoner: llm,
+		MaxRounds: *rounds, IncludeTests: *tests, EnableGosec: *gosec, EnableVulncheck: *vuln,
+		EnableTriage: *triage, Reasoner: llm,
 	}, func(snap *model.Result) {
 		fmt.Fprintf(os.Stderr, "\r阶段 %-12s", snap.Engagement.Stage)
 	})
@@ -138,10 +142,11 @@ func cmdAudit(args []string) int {
 }
 
 func printText(res *model.Result) {
-	fmt.Printf("%s %s\n目标  %s\n文件 %d  函数 %d  调用 %d\n假设 %d  确认 %d  待复核 %d  驳回 %d  精确率 %.1f%%\n\n",
+	fmt.Printf("%s %s\n目标  %s\n文件 %d  函数 %d  调用 %d\n假设 %d  确认 %d  待复核 %d  驳回 %d  精确率 %.1f%%  轮次 %d  未覆盖 %d\n\n",
 		version.Product, version.Version, res.Engagement.Target,
 		res.Summary.Files, res.Summary.Funcs, res.Summary.Calls,
-		res.Stats.Hypotheses, res.Stats.Confirmed, res.Stats.Likely, res.Stats.Rejected, res.Stats.Precision*100)
+		res.Stats.Hypotheses, res.Stats.Confirmed, res.Stats.Likely, res.Stats.Rejected, res.Stats.Precision*100,
+		res.Stats.Rounds, res.Stats.Uncovered)
 	if len(res.Findings) == 0 {
 		fmt.Println("没有升级为发现的假设。")
 		return
@@ -153,6 +158,9 @@ func printText(res *model.Result) {
 		}
 		fmt.Printf("[%s] %-4s %-6s %s:%d %s\n    %s\n    修复: %s\n",
 			mark, sev(f.Severity), f.RuleID, f.File, f.Line, f.Title, f.Evidence, f.Remediation)
+		if f.Advisory != nil {
+			fmt.Printf("    复核(%s/%s): %s\n", f.Advisory.Verdict, f.Advisory.Priority, f.Advisory.Rationale)
+		}
 	}
 }
 

@@ -1,5 +1,7 @@
 package facts
 
+import "strings"
+
 // Program 是一次扫描得到的程序事实。规则与验证器只读这份结构，不再回看对话。
 type Program struct {
 	Root     string
@@ -9,8 +11,10 @@ type Program struct {
 	Funcs    []Func
 	Calls    []Call
 	Flows    []Flow
+	Returns  []Return
 	Markers  []Marker
 	Secrets  []Secret
+	Surfaces []Surface
 	Notes    []string
 }
 
@@ -27,24 +31,27 @@ type Param struct {
 }
 
 type Func struct {
-	ID        string
-	Name      string
-	Pkg       string
-	File      string
-	Line      int
-	Handler   bool
-	Sensitive bool
-	Reachable bool
-	Params    []Param
+	ID             string
+	Name           string
+	Pkg            string
+	File           string
+	Line           int
+	Handler        bool
+	Sensitive      bool
+	Reachable      bool
+	ReturnsTainted bool
+	Params         []Param
 }
 
 type Arg struct {
-	Index   int
-	Kind    string
-	Text    string
-	Const   bool
-	Idents  []string
-	Tainted bool
+	Index     int
+	Kind      string
+	Text      string
+	Const     bool
+	Idents    []string
+	Tainted   bool
+	Sanitized bool
+	Sanitizer string
 }
 
 type Call struct {
@@ -56,6 +63,8 @@ type Call struct {
 	PkgPath     string
 	Recv        string
 	LocalCallee string
+	Domain      string
+	Category    string
 	Args        []Arg
 	Evidence    string
 }
@@ -65,6 +74,33 @@ type Flow struct {
 	Lhs       []string
 	RhsIdents []string
 	Source    bool
+	Sanitized bool
+	Sanitizer string
+	CallLocal string
+	CallRecv  string
+	CallSel   string
+}
+
+// Return 记录 return 表达式，供函数返回值污点摘要使用。
+type Return struct {
+	FuncID    string
+	Idents    []string
+	Source    bool
+	Sanitized bool
+	Sanitizer string
+	CallLocal string
+	CallRecv  string
+	CallSel   string
+}
+
+// Surface 是一个可能接收外部数据的汇点位置，覆盖账本用它和假设数量对账。
+type Surface struct {
+	Domain   string
+	Category string
+	File     string
+	Line     int
+	FuncID   string
+	Sel      string
 }
 
 type Marker struct {
@@ -129,6 +165,48 @@ func (p *Program) Lookup(pkg, name string) *Func {
 		if p.Funcs[i].Pkg == pkg && p.Funcs[i].Name == name {
 			return &p.Funcs[i]
 		}
+	}
+	return nil
+}
+
+// LookupMethod 按接收者名字匹配同包方法。先找精确的 recv.name；
+// 没有再找唯一的 .name 后缀，避免把同名方法混在一起。
+func (p *Program) LookupMethod(pkg, recv, name string) *Func {
+	if name == "" {
+		return nil
+	}
+	exact := recv + "." + name
+	var suffix *Func
+	ambiguous := false
+	for i := range p.Funcs {
+		fn := &p.Funcs[i]
+		if fn.Pkg != pkg {
+			continue
+		}
+		if fn.Name == exact {
+			return fn
+		}
+		if strings.HasSuffix(fn.Name, "."+name) {
+			if suffix == nil {
+				suffix = fn
+			} else {
+				ambiguous = true
+			}
+		}
+	}
+	if ambiguous {
+		return nil
+	}
+	return suffix
+}
+
+// Callee 解析一次本地调用的目标函数；本包普通函数优先，其次按方法名匹配。
+func (p *Program) Callee(pkg, local, recv, sel string) *Func {
+	if local != "" {
+		return p.Lookup(pkg, local)
+	}
+	if recv != "" && sel != "" {
+		return p.LookupMethod(pkg, recv, sel)
 	}
 	return nil
 }

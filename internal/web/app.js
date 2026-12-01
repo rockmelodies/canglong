@@ -52,7 +52,7 @@ function statusText(s) {
   return {
     confirmed: "已确认", "needs-review": "待复核", likely: "待复核", rejected: "已驳回", blocked: "已阻断",
     pending: "待处理", approved: "已签收", running: "进行中", completed: "已完成", failed: "失败", done: "已完成",
-    queued: "排队", open: "进行中",
+    queued: "排队", open: "进行中", met: "已覆盖", exhausted: "已收口",
   }[s] || s || "";
 }
 function can(permission) {
@@ -171,13 +171,15 @@ function renderPage() {
 function viewDashboard() {
   const confirmed = state.list.reduce((n, x) => n + (x.confirmed || 0), 0);
   const rejected = state.list.reduce((n, x) => n + (x.rejected || 0), 0);
+  const uncovered = state.list.reduce((n, x) => n + (x.uncovered || 0), 0);
   const prec = confirmed + rejected === 0 ? 0 : confirmed / (confirmed + rejected);
   return `
-    <div class="page-head"><div><h1>总览</h1><p>确定性事实打底，验证器把假设收成可行动的发现。</p></div></div>
+    <div class="page-head"><div><h1>总览</h1><p>确定性事实打底，多轮编排推进，验证器把假设收成可行动的发现。</p></div></div>
     <div class="grid stats">
       ${stat("任务", state.list.length, "")}
       ${stat("已确认", confirmed, "ok")}
       ${stat("已驳回", rejected, "warn")}
+      ${stat("未覆盖", uncovered, "warn")}
       ${stat("精确率", pct(prec), "gold")}
     </div>
     <div class="grid cards-2" style="margin-top:16px">
@@ -187,8 +189,8 @@ function viewDashboard() {
       </section>
       <section class="card prose">
         <h2>这一轮在做什么</h2>
-        <p>规划器只下发领域目标。注入、路径、网络、密码学、凭据、暴露面和供应链执行器并行产出假设。验证器重新检查常量参数、污点和入口可达性。高影响发现在人工签收前停住。</p>
-        <p style="margin-top:10px">红队侧是受治理的证据链：复核、影响面、修复建议、签收。不生成载荷，也不执行利用。</p>
+        <p>规划器只下发领域目标。第一轮跑高信号规则，后续轮次展开 ORM、模板等启发式规则，执行器并行产出假设。验证器重新检查常量参数、清理函数、污点和入口可达性。覆盖账本把汇点面和假设对账，没有检查过的类别不会被写成干净。</p>
+        <p style="margin-top:10px">红队侧是受治理的证据链：复核、影响面、修复建议、签收。不生成载荷，也不执行利用。模型复核只补充意见，不改变裁决。</p>
       </section>
     </div>`;
 }
@@ -204,12 +206,12 @@ function viewAudits() {
 
 function engagementTable(rows) {
   if (!rows.length) return `<div class="empty">还没有任务。点右上角「新建审计」。</div>`;
-  return `<table><thead><tr><th>名称</th><th>状态</th><th>阶段</th><th>确认</th><th>驳回</th><th>精确率</th><th></th></tr></thead><tbody>
+  return `<table><thead><tr><th>名称</th><th>状态</th><th>阶段</th><th>确认</th><th>驳回</th><th>轮次</th><th>未覆盖</th><th>精确率</th><th></th></tr></thead><tbody>
     ${rows.map((r) => `<tr>
       <td><b>${esc(r.name)}</b><div class="muted small">${esc(r.target)}</div><div class="muted small">${esc([r.owner, r.team].filter(Boolean).join(" · "))}</div></td>
       <td><span class="pill ${esc(r.status)}">${esc(statusText(r.status))}</span></td>
       <td>${esc(stageName(r.stage))}</td>
-      <td>${r.confirmed || 0}</td><td>${r.rejected || 0}</td><td>${pct(r.precision)}</td>
+      <td>${r.confirmed || 0}</td><td>${r.rejected || 0}</td><td>${r.rounds || 0}</td><td>${r.uncovered || 0}</td><td>${pct(r.precision)}</td>
       <td><button class="btn-ghost" data-open="${esc(r.id)}">进入</button></td>
     </tr>`).join("")}
   </tbody></table>`;
@@ -236,7 +238,8 @@ function findingTable(rows) {
       <td><span class="pill ${esc(f.status)}">${esc(statusText(f.status))}</span></td>
       <td class="mono">${esc(f.rule_id)}</td>
       <td>${esc(f.engagement_name || "")}<div class="mono">${esc(f.file)}:${f.line || ""} ${esc(f.function || "")}</div></td>
-      <td><b>${esc(f.title)}</b><div class="evidence">${esc(f.evidence || "")}</div><div class="muted small">${esc(f.remediation || "")}</div></td>
+      <td><b>${esc(f.title)}</b><div class="evidence">${esc(f.evidence || "")}</div><div class="muted small">${esc(f.remediation || "")}</div>
+        ${f.source ? `<div class="muted small">来源 ${esc(f.source)}${f.advisory ? ` · 复核 ${esc(f.advisory.verdict)}/${esc(f.advisory.priority)}：${esc(f.advisory.rationale)}` : ""}</div>` : ""}</td>
     </tr>`).join("")}
   </tbody></table>`;
 }
@@ -284,10 +287,12 @@ function viewUsers() {
 function viewArchitecture() {
   const items = [
     ["规划器", "按导入和结构标记把审计拆成领域目标，不给执行器逐步指令。"],
+    ["编排器", "第一轮跑高信号规则，后续轮次展开 ORM、模板等启发式规则；没有新假设时提前收口。"],
     ["执行器", "注入、路径、网络、密码学、凭据、暴露面、供应链并行产生假设。"],
-    ["验证器", "重放调用、常量参数、污点和入口可达性。常量汇点直接驳回。"],
-    ["裁决器", "只有确认或待复核能成为发现。外部扫描不能单独升级为确认。"],
-    ["记忆", "目标、假设、裁决、发现和审批是一张可切片的图，不是整段对话。"],
+    ["验证器", "重放调用、常量参数、清理函数、污点和入口可达性。常量汇点直接驳回。"],
+    ["覆盖账本", "把汇点面和假设对账。有汇点面却没有假设的类别记为未覆盖，不能算干净。"],
+    ["裁决器", "只有确认或待复核能成为发现。外部扫描和启发式规则不能单独升级为确认。"],
+    ["记忆", "目标、假设、裁决、发现、覆盖和审批是一张可切片的图，不是整段对话。"],
     ["审批门", "高影响发现先停住。战役步骤只有复核、影响面、修复建议和签收。"],
     ["访问控制", "RBAC 决定角色能做哪类操作。ABAC 再用团队、授权路径和许可级别收紧到具体任务。"],
   ];
@@ -297,9 +302,9 @@ function viewArchitecture() {
     <section class="card prose" style="margin-top:16px">
       <h2>事实从哪里来</h2>
       <ul class="list">
-        <li>标准库语法树、包内污点传播、从 main / init / HTTP 处理函数出发的可达性。</li>
+        <li>标准库语法树、包内与跨函数污点传播、清理函数识别、从 main / init / HTTP 处理函数出发的可达性。</li>
         <li>可选的 govulncheck 与 gosec。前者可以成为供应链发现，后者只保留为待复核假设。</li>
-        <li>若配置了 OpenAI 兼容接口，模型只补写已确认发现的修复叙述，不能改裁决。</li>
+        <li>若配置了 OpenAI 兼容接口，模型可以给发现补写修复叙述或复核意见，不能改裁决。</li>
       </ul>
     </section>`;
 }
@@ -353,21 +358,41 @@ function tabBody(res, tab) {
       ${stat("确认", s.confirmed || 0, "ok")}
       ${stat("待复核", s.likely || 0, "warn")}
       ${stat("驳回", s.rejected || 0, "gold")}
+      ${stat("轮次", s.rounds || 0, "")}
+      ${stat("未覆盖", s.uncovered || 0, "warn")}
     </div>
     <section class="card" style="margin-top:16px">
       <div class="label">程序事实</div>
       <p>模块 ${esc(sum.module || "未识别")} · 文件 ${sum.files || 0} · 函数 ${sum.funcs || 0} · 调用 ${sum.calls || 0} · 耗时 ${s.duration_ms || 0} ms · 精确率 ${pct(s.precision)}</p>
       ${(sum.notes || []).map((n) => `<div class="muted small">${esc(n)}</div>`).join("")}
     </section>
+    ${coverageCard(res)}
     <section class="card" style="margin-top:16px"><div class="label">优先看的发现</div>${findingTable((res.findings || []).slice(0, 8))}</section>`;
+}
+
+function coverageCard(res) {
+  const cov = res.coverage || [];
+  if (!cov.length) return "";
+  return `<section class="card" style="margin-top:16px">
+    <div class="label">覆盖账本</div>
+    <table><thead><tr><th>领域</th><th>类别</th><th>汇点面</th><th>假设</th><th>确认</th><th>待复核</th><th>驳回</th><th>未覆盖</th></tr></thead><tbody>
+      ${cov.flatMap((c) => (c.categories || []).map((cat) => `<tr>
+        <td>${esc(c.domain)} <span class="pill ${c.complete ? "done" : "pending"}">${c.complete ? "完整" : "有缺口"}</span></td>
+        <td class="mono">${esc(cat.category)}</td><td>${cat.surfaces || 0}</td><td>${cat.hypotheses || 0}</td>
+        <td>${cat.confirmed || 0}</td><td>${cat.likely || 0}</td><td>${cat.rejected || 0}</td>
+        <td>${cat.uncovered || 0}</td>
+      </tr>`)).join("")}
+    </tbody></table>
+    <p class="muted small" style="margin-top:10px">没有覆盖证据的类别不会被写成干净。第一轮跑高信号规则，后续轮次展开启发式规则。</p>
+  </section>`;
 }
 
 function verifyTab(res) {
   const rows = (res.verdicts || []).filter((v) => state.showRejected || v.status !== "rejected");
   return `<section class="card">
     <label class="checks"><input type="checkbox" id="show-rejected" ${state.showRejected ? "checked" : ""}/> 显示已驳回</label>
-    <table><thead><tr><th>裁决</th><th>规则</th><th>函数</th><th>轨迹</th></tr></thead><tbody>
-      ${rows.map((v) => `<tr><td><span class="pill ${esc(v.status)}">${esc(statusText(v.status))}</span></td><td class="mono">${esc(v.rule_id)}</td><td>${esc(v.func_name || "")}</td><td>${esc((v.trace || []).join("；"))}</td></tr>`).join("") || `<tr><td colspan="4" class="empty">没有裁决</td></tr>`}
+    <table><thead><tr><th>裁决</th><th>置信</th><th>规则</th><th>函数</th><th>轨迹</th></tr></thead><tbody>
+      ${rows.map((v) => `<tr><td><span class="pill ${esc(v.status)}">${esc(statusText(v.status))}</span>${v.sanitized ? ' <span class="muted small">已清理</span>' : ""}</td><td>${esc(v.confidence || "—")}</td><td class="mono">${esc(v.rule_id)}</td><td>${esc(v.func_name || "")}</td><td>${esc((v.trace || []).join("；"))}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">没有裁决</td></tr>`}
     </tbody></table></section>`;
 }
 
@@ -413,11 +438,11 @@ function reportTab(res) {
 function memoryGraph(mem) {
   const all = (mem && mem.nodes) || [];
   let nodes = all.filter((n) => n.status !== "rejected");
-  if (nodes.length > 48) nodes = nodes.filter((n) => n.kind === "goal" || n.kind === "finding" || n.kind === "approval" || n.kind === "fact" || n.status === "confirmed");
+  if (nodes.length > 48) nodes = nodes.filter((n) => n.kind === "goal" || n.kind === "finding" || n.kind === "approval" || n.kind === "fact" || n.kind === "coverage" || n.status === "confirmed");
   if (!nodes.length) return `<div class="empty">记忆图还是空的。</div>`;
   const ids = new Set(nodes.map((n) => n.id));
   const edges = ((mem && mem.edges) || []).filter((e) => ids.has(e.from) && ids.has(e.to));
-  const cols = ["fact", "goal", "hypothesis", "verdict", "finding", "approval"];
+  const cols = ["fact", "goal", "coverage", "hypothesis", "verdict", "finding", "approval"];
   const grouped = cols.map((k) => nodes.filter((n) => n.kind === k)).filter((g) => g.length);
   const pos = {};
   const colW = 180, rowH = 64, pad = 20;
@@ -460,10 +485,12 @@ function openCreate() {
       <label>名称<input name="name" type="text" placeholder="例如 vulnapp" /></label>
       <label>目标路径<input name="target" type="text" placeholder="F:\\path\\to\\module" required /></label>
       <label>预算（秒）<input name="budget" type="number" min="10" max="3600" value="180" /></label>
+      <label>编排轮次<input name="rounds" type="number" min="1" max="8" value="3" /></label>
       <div class="checks">
         <label><input name="tests" type="checkbox" />包含测试文件</label>
         <label><input name="vuln" type="checkbox" checked />govulncheck</label>
         <label><input name="gosec" type="checkbox" />gosec 仅作假设</label>
+        ${state.meta.llm ? `<label><input name="triage" type="checkbox" ${state.meta.triage ? "checked" : ""}/>模型复核（只给意见）</label>` : ""}
       </div>
       <div class="dialog-actions">
         ${state.meta.sample ? `<button type="button" class="btn-ghost" id="use-sample">填入样例</button>` : ""}
@@ -490,9 +517,11 @@ async function submitCreate(ev) {
         name: fd.get("name"),
         target: fd.get("target"),
         budget_seconds: Number(fd.get("budget") || 180),
+        max_rounds: Number(fd.get("rounds") || 3),
         include_tests: fd.get("tests") === "on",
         enable_vulncheck: fd.get("vuln") === "on",
         enable_gosec: fd.get("gosec") === "on",
+        enable_triage: fd.get("triage") === "on",
       }),
     });
     closeModal();

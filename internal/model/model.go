@@ -3,11 +3,15 @@
 package model
 
 // Options 是一次审计的边界。预算用秒，超时后保留检查点并结束本轮。
+// MaxRounds 控制编排轮次：第一轮只跑高信号规则，后续轮次再展开启发式规则。
+// EnableTriage 打开模型复核对，模型只补充意见，不改变验证器裁决。
 type Options struct {
 	BudgetSeconds   int  `json:"budget_seconds"`
+	MaxRounds       int  `json:"max_rounds,omitempty"`
 	IncludeTests    bool `json:"include_tests"`
 	EnableGosec     bool `json:"enable_gosec"`
 	EnableVulncheck bool `json:"enable_vulncheck"`
+	EnableTriage    bool `json:"enable_triage,omitempty"`
 }
 
 // Engagement 是一次面向目标代码的审计任务。
@@ -38,31 +42,40 @@ type FactSummary struct {
 }
 
 // Goal 是规划器下发的领域目标。执行器只领取自己的目标，不接收逐步指令。
+// Status 记录目标的收口状态：open 仍在检查、met 覆盖完整、exhausted 仍有缺口但预算或规则已用尽。
 type Goal struct {
-	ID     string `json:"id"`
-	Domain string `json:"domain"`
-	Title  string `json:"title"`
-	Brief  string `json:"brief"`
+	ID       string    `json:"id"`
+	Domain   string    `json:"domain"`
+	Title    string    `json:"title"`
+	Brief    string    `json:"brief"`
+	Status   string    `json:"status,omitempty"`
+	Round    int       `json:"round,omitempty"`
+	Coverage *Coverage `json:"coverage,omitempty"`
 }
 
 // Hypothesis 是待验证的漏洞假设，本身不是结论。
 type Hypothesis struct {
-	ID         string `json:"id"`
-	GoalID     string `json:"goal_id,omitempty"`
-	RuleID     string `json:"rule_id"`
-	Domain     string `json:"domain"`
-	Kind       string `json:"kind"` // taint, structural, supply, external
-	Title      string `json:"title"`
-	Severity   string `json:"severity"`
-	CWE        string `json:"cwe,omitempty"`
-	File       string `json:"file,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	FuncID     string `json:"func_id,omitempty"`
-	FuncName   string `json:"func_name,omitempty"`
-	Sink       string `json:"sink,omitempty"`
-	ArgIndexes []int  `json:"arg_indexes,omitempty"`
-	Evidence   string `json:"evidence,omitempty"`
-	Detail     string `json:"detail,omitempty"`
+	ID          string `json:"id"`
+	GoalID      string `json:"goal_id,omitempty"`
+	RuleID      string `json:"rule_id"`
+	Domain      string `json:"domain"`
+	Kind        string `json:"kind"` // taint, structural, heuristic, supply, external
+	Source      string `json:"source,omitempty"`
+	Status      string `json:"status,omitempty"` // open, confirmed, likely, rejected, blocked
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Round       int    `json:"round,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Title       string `json:"title"`
+	Severity    string `json:"severity"`
+	CWE         string `json:"cwe,omitempty"`
+	File        string `json:"file,omitempty"`
+	Line        int    `json:"line,omitempty"`
+	FuncID      string `json:"func_id,omitempty"`
+	FuncName    string `json:"func_name,omitempty"`
+	Sink        string `json:"sink,omitempty"`
+	ArgIndexes  []int  `json:"arg_indexes,omitempty"`
+	Evidence    string `json:"evidence,omitempty"`
+	Detail      string `json:"detail,omitempty"`
 }
 
 // Verdict 是验证器对单条假设的确定性裁决。
@@ -72,28 +85,76 @@ type Verdict struct {
 	RuleID       string   `json:"rule_id"`
 	FuncName     string   `json:"func_name,omitempty"`
 	Status       string   `json:"status"` // confirmed, likely, rejected, blocked
+	Confidence   string   `json:"confidence,omitempty"` // high, medium, low
 	Reachable    bool     `json:"reachable"`
+	Sanitized    bool     `json:"sanitized,omitempty"`
 	Trace        []string `json:"trace"`
 }
 
 // Finding 是裁决通过后才允许出现的发现。
 type Finding struct {
-	ID          string   `json:"id"`
-	RuleID      string   `json:"rule_id"`
-	Domain      string   `json:"domain"`
-	Title       string   `json:"title"`
-	Severity    string   `json:"severity"`
-	Status      string   `json:"status"` // confirmed, needs-review
-	CWE         string   `json:"cwe,omitempty"`
-	File        string   `json:"file,omitempty"`
-	Line        int      `json:"line,omitempty"`
-	Function    string   `json:"function,omitempty"`
-	Evidence    string   `json:"evidence,omitempty"`
-	Remediation string   `json:"remediation"`
-	Narrative   string   `json:"narrative,omitempty"`
-	Reachable   bool     `json:"reachable"`
-	Trace       []string `json:"trace,omitempty"`
-	GoalID      string   `json:"goal_id,omitempty"`
+	ID          string    `json:"id"`
+	RuleID      string    `json:"rule_id"`
+	Domain      string    `json:"domain"`
+	Title       string    `json:"title"`
+	Severity    string    `json:"severity"`
+	Status      string    `json:"status"` // confirmed, needs-review
+	CWE         string    `json:"cwe,omitempty"`
+	File        string    `json:"file,omitempty"`
+	Line        int       `json:"line,omitempty"`
+	Function    string    `json:"function,omitempty"`
+	Evidence    string    `json:"evidence,omitempty"`
+	Remediation string    `json:"remediation"`
+	Narrative   string    `json:"narrative,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	Fingerprint string    `json:"fingerprint,omitempty"`
+	Round       int       `json:"round,omitempty"`
+	Reachable   bool      `json:"reachable"`
+	Trace       []string  `json:"trace,omitempty"`
+	GoalID      string    `json:"goal_id,omitempty"`
+	Advisory    *Advisory `json:"advisory,omitempty"`
+}
+
+// Advisory 是模型对发现的复核意见。它不改变验证器的裁决。
+type Advisory struct {
+	Verdict   string `json:"verdict"` // supports, questions, unknown
+	Priority  string `json:"priority,omitempty"` // high, medium, low
+	Rationale string `json:"rationale"`
+	Source    string `json:"source,omitempty"`
+}
+
+// SinkCoverage 统计一个汇点类别在一个安全域内的覆盖情况。
+type SinkCoverage struct {
+	Category   string `json:"category"`
+	Surfaces   int    `json:"surfaces"`
+	Hypotheses int    `json:"hypotheses"`
+	Confirmed  int    `json:"confirmed"`
+	Likely     int    `json:"likely"`
+	Rejected   int    `json:"rejected"`
+	Uncovered  int    `json:"uncovered"`
+}
+
+// Coverage 是一个领域目标的覆盖账本。没有覆盖证据的领域不能算干净。
+type Coverage struct {
+	GoalID     string         `json:"goal_id"`
+	Domain     string         `json:"domain"`
+	Categories []SinkCoverage `json:"categories"`
+	Surfaces   int            `json:"surfaces"`
+	Hypotheses int            `json:"hypotheses"`
+	Uncovered  int            `json:"uncovered"`
+	Complete   bool           `json:"complete"`
+	Gaps       []string       `json:"gaps,omitempty"`
+}
+
+// Round 记录一轮编排的产出，用于回放。
+type Round struct {
+	Index     int      `json:"index"`
+	Goals     []string `json:"goals,omitempty"`
+	New       int      `json:"new"`
+	Confirmed int      `json:"confirmed"`
+	Likely    int      `json:"likely"`
+	Rejected  int      `json:"rejected"`
+	Notes     []string `json:"notes,omitempty"`
 }
 
 // Approval 是高影响动作前的人工审批门。
@@ -165,6 +226,9 @@ type Stats struct {
 	Rejected   int     `json:"rejected"`
 	Blocked    int     `json:"blocked"`
 	Findings   int     `json:"findings"`
+	Rounds     int     `json:"rounds"`
+	Uncovered  int     `json:"uncovered"`
+	Advised    int     `json:"advised"`
 	Precision  float64 `json:"precision"`
 	DurationMS int64   `json:"duration_ms"`
 }
@@ -179,6 +243,8 @@ type Result struct {
 	Findings       []Finding    `json:"findings"`
 	Approvals      []Approval   `json:"approvals"`
 	Campaign       *Campaign    `json:"campaign,omitempty"`
+	Coverage       []Coverage   `json:"coverage,omitempty"`
+	Rounds         []Round      `json:"rounds,omitempty"`
 	Memory         MemoryGraph  `json:"memory"`
 	Events         []Event      `json:"events"`
 	Stats          Stats        `json:"stats"`
@@ -197,6 +263,8 @@ type Summary struct {
 	Likely     int     `json:"likely"`
 	Rejected   int     `json:"rejected"`
 	Findings   int     `json:"findings"`
+	Rounds     int     `json:"rounds"`
+	Uncovered  int     `json:"uncovered"`
 	Precision  float64 `json:"precision"`
 	DurationMS int64   `json:"duration_ms"`
 	OwnerID    string  `json:"owner_id,omitempty"`

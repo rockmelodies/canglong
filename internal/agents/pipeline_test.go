@@ -100,6 +100,29 @@ func TestPipelineSeparatesConfirmedFromRejected(t *testing.T) {
 	if len(res.ReportMarkdown) < 80 {
 		t.Fatal("报告过短")
 	}
+	if len(res.Rounds) == 0 || res.Stats.Rounds != len(res.Rounds) {
+		t.Fatalf("缺少编排轮次: rounds=%d stats=%d", len(res.Rounds), res.Stats.Rounds)
+	}
+	if len(res.Coverage) == 0 {
+		t.Fatal("缺少覆盖账本")
+	}
+	met := false
+	for _, g := range res.Goals {
+		if g.Status == "met" {
+			met = true
+		}
+		if g.Status == "" {
+			t.Fatalf("目标状态为空: %+v", g)
+		}
+	}
+	if !met {
+		t.Fatalf("至少应有一个目标覆盖完整: %+v", res.Goals)
+	}
+	for _, h := range res.Hypotheses {
+		if h.Source == "" || h.Fingerprint == "" || h.Status == "" {
+			t.Fatalf("假设账本字段不完整: %+v", h)
+		}
+	}
 	if t.Failed() {
 		for _, f := range res.Findings {
 			t.Logf("finding %s %s %s %s", f.Status, f.RuleID, f.Function, f.Evidence)

@@ -16,9 +16,33 @@ import (
 )
 
 var (
-	secretName = regexp.MustCompile(`(?i)(pass(word|wd)?|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)`)
+	secretName = regexp.MustCompile(`(?i)(pass(word|wd)?|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential|dsn|database[_-]?url|connection[_-]?string|bearer|auth[_-]?token|refresh[_-]?token|salt)`)
 	sensitive  = regexp.MustCompile(`(?i)(token|password|passwd|secret|api[-_]?key|nonce|session|otp|credential)`)
 )
+
+// sanitizerOf 返回能证明该表达式的强清理函数。只匹配表达式开头的清理调用，
+// 避免把 fmt.Sprintf("... %s", filepath.Base(x)+y) 这类外层格式化误判成安全。
+func sanitizerOf(text string) string {
+	t := strings.TrimSpace(text)
+	switch {
+	case strings.HasPrefix(t, "strconv.Atoi(") ||
+		strings.HasPrefix(t, "strconv.ParseInt(") ||
+		strings.HasPrefix(t, "strconv.ParseUint(") ||
+		strings.HasPrefix(t, "strconv.ParseFloat(") ||
+		strings.HasPrefix(t, "strconv.ParseBool("):
+		return "strconv"
+	case strings.HasPrefix(t, "filepath.Base("):
+		return "filepath.Base"
+	case strings.HasPrefix(t, "html.EscapeString(") ||
+		strings.HasPrefix(t, "template.HTMLEscapeString(") ||
+		strings.HasPrefix(t, "template.JSEscapeString("):
+		return "html.EscapeString"
+	case strings.HasPrefix(t, "regexp.QuoteMeta("):
+		return "regexp.QuoteMeta"
+	default:
+		return ""
+	}
+}
 
 // Options 控制事实提取的范围。
 type Options struct {
@@ -259,6 +283,9 @@ func (b *builder) consumeFunc(fn *ast.FuncDecl) {
 			b.addServer(st)
 		case *ast.KeyValueExpr:
 			b.addSkipVerify(st)
+			b.addFieldSecret(st)
+		case *ast.ReturnStmt:
+			b.addReturn(st)
 		}
 		return true
 	})
@@ -273,21 +300,29 @@ func (b *builder) addAssign(st *ast.AssignStmt) {
 			lhs = append(lhs, id.Name)
 		}
 	}
-	var rhsIdents []string
-	source := false
-	for i, r := range st.Rhs {
-		rhsIdents = append(rhsIdents, identsOf(r)...)
-		if isSourceExpr(b.expr(r)) {
-			source = true
-		}
-		if i < len(lhs) {
-			b.maybeSecret(lhs[i], r, b.line(st), b.fn.ID)
-		}
+	if len(lhs) == 0 || len(st.Rhs) == 0 {
+		return
 	}
-	if len(lhs) > 0 {
+	for i, name := range lhs {
+		rhs := st.Rhs[0]
+		if i < len(st.Rhs) {
+			rhs = st.Rhs[i]
+		}
+		text := b.expr(rhs)
+		local, recv, sel := callTarget(rhs, b.imports)
+		san := sanitizerOf(text)
 		b.prog.Flows = append(b.prog.Flows, Flow{
-			FuncID: b.fn.ID, Lhs: lhs, RhsIdents: unique(rhsIdents), Source: source,
+			FuncID:    b.fn.ID,
+			Lhs:       []string{name},
+			RhsIdents: identsOf(rhs),
+			Source:    isSourceExpr(text),
+			Sanitized: san != "",
+			Sanitizer: san,
+			CallLocal: local,
+			CallRecv:  recv,
+			CallSel:   sel,
 		})
+		b.maybeSecret(name, rhs, b.line(st), b.fn.ID)
 	}
 }
 
@@ -297,12 +332,33 @@ func (b *builder) addRange(st *ast.RangeStmt) {
 		return
 	}
 	text := b.expr(st.X)
+	san := sanitizerOf(text)
 	b.prog.Flows = append(b.prog.Flows, Flow{
 		FuncID:    b.fn.ID,
 		Lhs:       []string{id.Name},
 		RhsIdents: identsOf(st.X),
 		Source:    isSourceExpr(text),
+		Sanitized: san != "",
+		Sanitizer: san,
 	})
+}
+
+func (b *builder) addReturn(st *ast.ReturnStmt) {
+	for _, r := range st.Results {
+		text := b.expr(r)
+		local, recv, sel := callTarget(r, b.imports)
+		san := sanitizerOf(text)
+		b.prog.Returns = append(b.prog.Returns, Return{
+			FuncID:    b.fn.ID,
+			Idents:    identsOf(r),
+			Source:    isSourceExpr(text),
+			Sanitized: san != "",
+			Sanitizer: san,
+			CallLocal: local,
+			CallRecv:  recv,
+			CallSel:   sel,
+		})
+	}
 }
 
 func (b *builder) addLocalVar(st *ast.GenDecl) {
@@ -316,12 +372,20 @@ func (b *builder) addLocalVar(st *ast.GenDecl) {
 				continue
 			}
 			val := vs.Values[i]
+			text := b.expr(val)
+			local, recv, sel := callTarget(val, b.imports)
+			san := sanitizerOf(text)
 			b.maybeSecret(name.Name, val, b.line(name), b.fn.ID)
 			b.prog.Flows = append(b.prog.Flows, Flow{
 				FuncID:    b.fn.ID,
 				Lhs:       []string{name.Name},
 				RhsIdents: identsOf(val),
-				Source:    isSourceExpr(b.expr(val)),
+				Source:    isSourceExpr(text),
+				Sanitized: san != "",
+				Sanitizer: san,
+				CallLocal: local,
+				CallRecv:  recv,
+				CallSel:   sel,
 			})
 		}
 	}
@@ -345,10 +409,251 @@ func (b *builder) addCall(call *ast.CallExpr) {
 		a.Index = i
 		c.Args = append(c.Args, a)
 	}
-	if local != "" || interesting(sel, pkgPath) {
+	b.classifySurface(&c)
+	if c.Category != "" || local != "" || interesting(sel, pkgPath) {
 		b.prog.Calls = append(b.prog.Calls, c)
 	}
 	b.maybePerm(call, pkgPath, sel)
+}
+
+// classifySurface 给调用点打上安全域和汇点类别，并把需要检查的动态汇点
+// 记入覆盖账本。常量汇点不需要假设，但结构型风险（监听、弱加密）始终记账。
+func (b *builder) classifySurface(c *Call) {
+	domain, category, indexes, always := b.callSurface(c)
+	if category == "" {
+		return
+	}
+	c.Domain, c.Category = domain, category
+	if always || anyDynamicArgs(c.Args, indexes) {
+		b.prog.Surfaces = append(b.prog.Surfaces, Surface{
+			Domain: domain, Category: category, File: c.File, Line: c.Line,
+			FuncID: c.FuncID, Sel: c.Sel,
+		})
+	}
+}
+
+func (b *builder) callSurface(c *Call) (domain, category string, indexes []int, always bool) {
+	sel, pkg := c.Sel, c.PkgPath
+	switch {
+	case isSQLCall(c, b.fileHasImport("database/sql")):
+		return "injection", "sql", []int{0}, false
+	case isORMCall(c):
+		return "injection", "orm", []int{0}, false
+	case isCmdCall(c):
+		return "injection", "command", cmdArgIndexes(c), false
+	case isTemplateCall(c, b.templateImport()):
+		idx := templateArgIndexes(c)
+		if len(idx) == 0 {
+			return "", "", nil, false
+		}
+		return "injection", "template", idx, false
+	case isFileCall(c):
+		idx := []int{0}
+		switch c.Sel {
+		case "Rename", "Symlink", "Link", "Chown":
+			idx = []int{0, 1}
+		}
+		return "path", "file", idx, false
+	case isArchiveJoin(c, b.fileHasImport("archive/zip") || b.fileHasImport("archive/tar")):
+		return "path", "archive", []int{0, 1}, false
+	case isHTTPClientCall(c, b.fileHasImport("net/http")):
+		return "network", "http-client", httpArgIndexes(c), false
+	case isRedirectCall(c):
+		return "network", "redirect", []int{2}, false
+	case pkg == "net/http" && (sel == "ListenAndServe" || sel == "ListenAndServeTLS"):
+		return "network", "server", nil, true
+	case pkg == "crypto/md5" || pkg == "crypto/sha1":
+		return "crypto", "hash", nil, true
+	case pkg == "crypto/des" || pkg == "crypto/rc4":
+		return "crypto", "cipher", nil, true
+	case pkg == "math/rand" && b.fn != nil && b.fn.Sensitive:
+		return "crypto", "random", nil, true
+	default:
+		return "", "", nil, false
+	}
+}
+
+func anyDynamicArgs(args []Arg, indexes []int) bool {
+	for _, i := range indexes {
+		if i >= 0 && i < len(args) && !args[i].Const {
+			return true
+		}
+	}
+	return false
+}
+
+func isSQLCall(c *Call, imported bool) bool {
+	if c.LocalCallee != "" || isRequestReceiver(c.Recv) {
+		return false
+	}
+	if !imported && c.PkgPath != "database/sql" {
+		return false
+	}
+	switch c.Sel {
+	case "Query", "QueryContext", "QueryRow", "QueryRowContext", "Exec", "ExecContext", "Prepare", "PrepareContext":
+		return c.PkgPath == "" || c.PkgPath == "database/sql"
+	default:
+		return false
+	}
+}
+
+func isORMCall(c *Call) bool {
+	if c.PkgPath != "" || c.LocalCallee != "" || isRequestReceiver(c.Recv) {
+		return false
+	}
+	switch c.Sel {
+	case "Raw", "Where", "Order", "Query", "QueryRow", "QueryContext", "Exec", "ExecContext":
+		return len(c.Args) > 0
+	default:
+		return false
+	}
+}
+
+// isRequestReceiver 排除常见的请求上下文变量名，避免把 c.Query("id")
+// 这类取参方法误当成 ORM 或 SQL 汇点。真正的 DB 接收者通常叫 db、tx、conn。
+func isRequestReceiver(name string) bool {
+	switch name {
+	case "c", "ctx", "r", "req", "request", "e", "ec", "ginCtx", "echoCtx":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCmdCall(c *Call) bool {
+	if c.PkgPath == "os/exec" {
+		return c.Sel == "Command" || c.Sel == "CommandContext"
+	}
+	if c.PkgPath == "syscall" {
+		return c.Sel == "Exec" || c.Sel == "StartProcess"
+	}
+	return c.PkgPath == "os" && c.Sel == "StartProcess"
+}
+
+func cmdArgIndexes(c *Call) []int {
+	start := 0
+	if c.Sel == "CommandContext" {
+		start = 1
+	}
+	if c.PkgPath == "syscall" {
+		start = 0
+	}
+	var idx []int
+	for i := start; i < len(c.Args); i++ {
+		idx = append(idx, i)
+	}
+	return idx
+}
+
+func isTemplateCall(c *Call, imported string) bool {
+	fluent := c.PkgPath == "" && imported != "" && c.LocalCallee == ""
+	if c.PkgPath != "text/template" && c.PkgPath != "html/template" && !fluent {
+		return false
+	}
+	switch c.Sel {
+	case "Parse", "ParseFiles":
+		return true
+	case "Execute", "ExecuteTemplate":
+		// 链式调用只能靠文件导入判断包类型；只有 text/template 的
+		// Execute 才把数据参数当作注入面，html/template 会自动转义。
+		if c.PkgPath == "" {
+			return imported == "text/template"
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func templateArgIndexes(c *Call) []int {
+	switch c.Sel {
+	case "Parse", "ParseFiles":
+		return []int{0}
+	case "Execute":
+		// text/template 不会自动按 HTML 上下文转义；html/template 会。
+		if c.PkgPath == "html/template" {
+			return nil
+		}
+		return []int{1}
+	case "ExecuteTemplate":
+		if c.PkgPath == "html/template" {
+			return nil
+		}
+		return []int{2}
+	default:
+		return nil
+	}
+}
+
+func isFileCall(c *Call) bool {
+	if c.PkgPath != "os" && c.PkgPath != "io/ioutil" {
+		return false
+	}
+	switch c.Sel {
+	case "ReadFile", "WriteFile", "Open", "OpenFile", "Create", "Remove", "RemoveAll",
+		"Rename", "Mkdir", "MkdirAll", "Chmod", "Chown", "ReadDir", "Stat", "Lstat",
+		"Symlink", "Link", "Truncate", "TempFile", "TempDir":
+		return len(c.Args) > 0
+	default:
+		return false
+	}
+}
+
+func isArchiveJoin(c *Call, archiveImported bool) bool {
+	if !archiveImported || c.PkgPath != "path/filepath" || (c.Sel != "Join" && c.Sel != "JoinLocal") {
+		return false
+	}
+	for _, a := range c.Args {
+		if containsName(a.Text) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsName(s string) bool {
+	return strings.Contains(s, ".Name")
+}
+
+func isHTTPClientCall(c *Call, httpImported bool) bool {
+	if c.PkgPath == "net" {
+		return c.Sel == "Dial" || c.Sel == "DialTimeout"
+	}
+	if c.PkgPath == "net/http" {
+		switch c.Sel {
+		case "Get", "Post", "Head", "PostForm", "NewRequest", "NewRequestWithContext":
+			return true
+		default:
+			return false
+		}
+	}
+	// http.Client 的方法调用无法从语法树确定接收者类型，用文件导入
+	// net/http 作为提示；这类假设仍要经过污点验证。
+	if httpImported && c.PkgPath == "" && c.LocalCallee == "" && !isRequestReceiver(c.Recv) {
+		switch c.Sel {
+		case "Get", "Post", "Head", "Do":
+			return true
+		}
+	}
+	return false
+}
+
+func httpArgIndexes(c *Call) []int {
+	if c.PkgPath == "net" {
+		return []int{1}
+	}
+	switch c.Sel {
+	case "NewRequest":
+		return []int{1}
+	case "NewRequestWithContext":
+		return []int{2}
+	default:
+		return []int{0}
+	}
+}
+
+func isRedirectCall(c *Call) bool {
+	return c.PkgPath == "net/http" && c.Sel == "Redirect"
 }
 
 func (b *builder) maybePerm(call *ast.CallExpr, pkgPath, sel string) {
@@ -410,6 +715,25 @@ func (b *builder) marker(kind string, line int, evidence string) {
 	b.prog.Markers = append(b.prog.Markers, Marker{
 		Kind: kind, FuncID: funcID, File: b.file, Line: line, Evidence: evidence,
 	})
+	if domain, category, ok := markerSurface(kind); ok {
+		b.prog.Surfaces = append(b.prog.Surfaces, Surface{
+			Domain: domain, Category: category, File: b.file, Line: line,
+			FuncID: funcID, Sel: kind,
+		})
+	}
+}
+
+func markerSurface(kind string) (domain, category string, ok bool) {
+	switch kind {
+	case "perm-world":
+		return "exposure", "perm", true
+	case "server-timeout":
+		return "network", "server", true
+	case "tls-skip":
+		return "crypto", "tls", true
+	default:
+		return "", "", false
+	}
 }
 
 func (b *builder) maybeSecret(name string, val ast.Expr, line int, funcID string) {
@@ -427,10 +751,37 @@ func (b *builder) maybeSecret(name string, val ast.Expr, line int, funcID string
 	if len(raw) < 8 || placeholder(raw) {
 		return
 	}
-	ev := name + " = " + trim(lit.Value, 80)
+	ev := name + " = " + maskSecret(raw)
 	b.prog.Secrets = append(b.prog.Secrets, Secret{
 		Name: name, FuncID: funcID, File: b.file, Line: line, Evidence: ev,
 	})
+	b.prog.Surfaces = append(b.prog.Surfaces, Surface{
+		Domain: "secret", Category: "secret", File: b.file, Line: line,
+		FuncID: funcID, Sel: "secret",
+	})
+}
+
+// maskSecret 只保留足以定位字面量的前缀，避免审计报告二次泄露凭据。
+func maskSecret(s string) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= 4 {
+		return "***"
+	}
+	if len(r) > 12 {
+		r = r[:12]
+	}
+	return string(r[:4]) + "***"
+}
+
+// addFieldSecret 覆盖结构体字面量里的凭据字段，例如 Config{APIKey: "..."}。
+func (b *builder) addFieldSecret(kv *ast.KeyValueExpr) {
+	id, ok := kv.Key.(*ast.Ident)
+	if !ok {
+		return
+	}
+	if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		b.maybeSecret(id.Name, kv.Value, b.line(kv), b.fn.ID)
+	}
 }
 
 func (b *builder) classify(e ast.Expr) Arg {
@@ -446,11 +797,25 @@ func (b *builder) classify(e ast.Expr) Arg {
 		if n.Op == token.ADD {
 			l := b.classify(n.X)
 			r := b.classify(n.Y)
+			// 只有常量前缀 + 已清理的动态部分才继承清理属性；
+			// 任何一侧仍是未清理的污点，整个拼接都不算安全。
+			san := ""
+			if l.Const && r.Sanitized {
+				san = r.Sanitizer
+			}
+			if r.Const && l.Sanitized {
+				san = l.Sanitizer
+			}
+			if l.Sanitized && r.Sanitized {
+				san = l.Sanitizer
+			}
 			return Arg{
-				Kind:   "concat",
-				Const:  l.Const && r.Const,
-				Text:   trim(b.expr(e), 120),
-				Idents: unique(append(append([]string{}, l.Idents...), r.Idents...)),
+				Kind:      "concat",
+				Const:     l.Const && r.Const,
+				Text:      trim(b.expr(e), 120),
+				Idents:    unique(append(append([]string{}, l.Idents...), r.Idents...)),
+				Sanitized: san != "",
+				Sanitizer: san,
 			}
 		}
 	case *ast.CallExpr:
@@ -463,21 +828,24 @@ func (b *builder) classify(e ast.Expr) Arg {
 		if isSourceExpr(text) {
 			kind = "source"
 		}
-		return Arg{Kind: kind, Text: text, Idents: identsOf(e)}
+		san := sanitizerOf(text)
+		return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san}
 	default:
 		text := trim(b.expr(e), 160)
 		kind := "expr"
 		if isSourceExpr(text) {
 			kind = "source"
 		}
-		return Arg{Kind: kind, Text: text, Idents: identsOf(e)}
+		san := sanitizerOf(text)
+		return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san}
 	}
 	text := trim(b.expr(e), 160)
 	kind := "expr"
 	if isSourceExpr(text) {
 		kind = "source"
 	}
-	return Arg{Kind: kind, Text: text, Idents: identsOf(e)}
+	san := sanitizerOf(text)
+	return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san}
 }
 
 func (b *builder) fileHasImport(path string) bool {
@@ -487,6 +855,17 @@ func (b *builder) fileHasImport(path string) bool {
 		}
 	}
 	return false
+}
+
+// templateImport 返回本文件导入的模板包路径。链式调用
+// template.New(...).Parse(...) 无法从语法树解析接收者类型，只能靠导入判断。
+func (b *builder) templateImport() string {
+	for _, p := range b.imports {
+		if p == "text/template" || p == "html/template" {
+			return p
+		}
+	}
+	return ""
 }
 
 func (b *builder) line(n ast.Node) int {
@@ -531,13 +910,34 @@ func resolveFun(e ast.Expr, imports map[string]string) (sel, pkgPath, recv, loca
 	}
 }
 
+// callTarget 提取赋值或 return 右侧的直接调用目标，供返回值污点摘要使用。
+func callTarget(e ast.Expr, imports map[string]string) (local, recv, sel string) {
+	for {
+		paren, ok := e.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		e = paren.X
+	}
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return "", "", ""
+	}
+	s, _, r, l := resolveFun(call.Fun, imports)
+	return l, r, s
+}
+
 func interesting(sel, pkg string) bool {
 	switch pkg {
 	case "os/exec":
 		return sel == "Command" || sel == "CommandContext"
+	case "syscall":
+		return sel == "Exec" || sel == "StartProcess"
 	case "os", "io/ioutil":
 		switch sel {
-		case "ReadFile", "WriteFile", "Open", "OpenFile", "Create", "Remove", "RemoveAll", "Rename", "Mkdir", "MkdirAll", "Chmod":
+		case "ReadFile", "WriteFile", "Open", "OpenFile", "Create", "Remove", "RemoveAll",
+			"Rename", "Mkdir", "MkdirAll", "Chmod", "Chown", "ReadDir", "Stat", "Lstat",
+			"Symlink", "Link", "Truncate", "TempFile", "TempDir", "StartProcess":
 			return true
 		}
 	case "net/http":
@@ -546,15 +946,23 @@ func interesting(sel, pkg string) bool {
 			"ListenAndServe", "ListenAndServeTLS", "HandleFunc", "Handle":
 			return true
 		}
+	case "net":
+		return sel == "Dial" || sel == "DialTimeout"
 	case "crypto/md5", "crypto/sha1", "crypto/des", "crypto/rc4":
 		return true
 	case "math/rand":
 		return true
 	case "path/filepath":
 		return sel == "Join" || sel == "JoinLocal"
+	case "text/template", "html/template":
+		switch sel {
+		case "Parse", "ParseFiles", "Execute", "ExecuteTemplate":
+			return true
+		}
 	}
 	switch sel {
 	case "Query", "QueryContext", "QueryRow", "QueryRowContext", "Exec", "ExecContext",
+		"Prepare", "PrepareContext", "Raw", "Where", "Order",
 		"HandleFunc", "Handle", "GET", "POST", "PUT", "DELETE", "PATCH":
 		return true
 	default:
@@ -592,6 +1000,10 @@ func isSourceExpr(s string) bool {
 	keys := []string{
 		"FormValue(", "PostFormValue(", "os.Getenv(", "os.Args",
 		"URL.Query(", "Header.Get(", "flag.Arg(", "Cookie(", "RequestURI",
+		"PathValue(", ".URL.Path", ".URL.RawQuery", "RawQuery",
+		"mux.Vars(", "chi.URLParam(", "c.Param(", "c.Query(", "c.PostForm(", "c.Form(",
+		"r.Form", "r.PostForm", "r.MultipartForm", "r.Header[", "r.Body", "c.Request.Body",
+		"ParseMultipartForm(", "FormFile(", "io.ReadAll(", "json.NewDecoder(",
 	}
 	for _, k := range keys {
 		if strings.Contains(s, k) {
