@@ -41,7 +41,129 @@ $env:CANGLONG_LLM_MODEL="..."
 $env:CANGLONG_LLM_TRIAGE="1"   # 可选：默认打开模型复核
 ```
 
+## AI 模型中心（M1.2）
+
+控制台新增「AI 模型」页（管理员与审计员可读，管理员可写）：
+
+- **多供应商**：OpenAI 兼容接口、Anthropic、Ollama。Base URL、模型、代理、超时、成本都可配置。
+- **角色路由**：`fast` 用于假设反证，`reasoning` 用于复核与修复叙述，`embedding` 预留给知识库检索。未绑定角色时自动使用第一个启用的供应商。
+- **连通性测试**：请求一次最小对话，返回延迟、状态和错误原因，并写回供应商健康状态。
+- **Token / 成本账本**：每次模型调用记录角色、供应商、模型、输入/输出 Token、延迟和成本（微单位）。
+- **密钥安全**：API Key 使用 AES-256-GCM 加密落库，AAD 绑定 `llm_providers.api_key`；接口只返回 `sk-****1234` 形式的掩码。主密钥来自 `CANGLONG_MASTER_KEY`，否则首次启动生成 `data/keys/master.key`（0600）。
+- **网络策略**：远程供应商必须使用 HTTPS；默认拦截环回、内网、链路本地和 CGNAT 地址。Ollama 自动允许本机，其他本机/内网模型需要显式勾选“允许内网/本机地址”。出站连接在拨号时重新解析并校验 IP，避免 DNS rebinding。
+
+控制面配置保存在 `data/control/control.json`，使用原子写入和 0600 权限。存储接口已抽象为 `control.Store`；当前会话无法执行 Go 工具链生成依赖校验，因此先用纯标准库文件实现，SQLite/PostgreSQL 适配器可在下一阶段替换而不改 API。
+
+## 执行总线与 MCP 节点（M1.3）
+
+控制台新增「执行节点」页：
+
+- **统一 Worker 总线**：本地确定性引擎（`facts.sniff`、`facts.extract`）、受控 Docker 沙箱（`audit.run`，需 `CANGLONG_SANDBOX_IMAGE`）、MCP/Hermes 节点。`GET /api/bus/workers` 返回健康、能力标签和工具列表。
+- **MCP 传输**：本地 `stdio`、`stdio-over-SSH`（本机 OpenSSH 客户端）、`SSE`、`Streamable HTTP`。
+- **工具发现与白名单**：`initialize` + `tools/list` 自动发现，描述截断到 512 字；只有加入白名单的 `tools/call` 才会被转发。
+- **健康心跳**：服务启动后每分钟探测启用的节点；`POST /api/mcp/servers/{id}/test` 返回延迟、状态和错误原因。
+- **安全边界**：stdio 命令必须命中 `CANGLONG_MCP_COMMANDS`（默认 `npx,uvx,node,python,python3,bun,deno,canglong-mcp`）；不使用 shell，环境变量只保留路径/语言相关项。SSH 远程参数拒绝空白和 shell 元字符；私钥写入 0600 临时文件并用后删除。HTTP 节点受 URL 白名单和内网拦截约束，Token/私钥均 AES-256-GCM 加密，接口只返回掩码。
+- **沙箱**：`CANGLONG_SANDBOX_IMAGE=<镜像>` 才会注册 Tier 1 Worker；容器固定 `--network none --read-only --memory 512m --pids-limit 128`，只执行固定 `audit --path /src`。
+
+新增 API：
+
+```text
+GET/POST         /api/mcp/servers
+GET/PATCH/DELETE /api/mcp/servers/{id}
+POST             /api/mcp/servers/{id}/test
+POST             /api/mcp/servers/{id}/discover
+GET/PUT          /api/mcp/servers/{id}/tools
+GET              /api/mcp/servers/{id}/health
+GET              /api/bus/workers
+```
+
+权限：`mcp:read`（管理员、审计员）、`mcp:write`（管理员）。
+
+## 新建审计向导与工作区（M2）
+
+「新建审计」升级为 3 步向导：
+
+1. **目标来源**：本地目录、Git 仓库（https/ssh、分支/Tag/Commit、可选基线 Diff、Token/SSH 私钥）、源码包上传（`.zip` / `.tar` / `.tar.gz` / `.tgz`）。
+2. **范围与维度**：预检语言、构建文件、框架；交互式目录树勾选；漏洞大类 / CWE / 战术卡包；自定义 glob 忽略规则。非 Go 或空目录会在预检阶段明确阻断。
+3. **模式与资源**：快速初筛（Tier 0）、深度代码审计（多轮 + 知识库）、混合深度挖掘（绑定 MCP / Hermes 节点）；预算、轮次、模型供应商、MCP 节点。
+
+安全边界：
+
+- Git 只允许 `https://` / `ssh://`；默认拦截环回、内网、链路本地和 CGNAT，仅管理员可显式放行内网。
+- 浅克隆 + `core.hooksPath=` 禁用 hooks；Token 通过 Git 配置环境注入，不进入 URL 或日志；SSH 私钥写入 0600 临时文件并用后删除；克隆超时 15 分钟、配额 2 GB。
+- 上传包拒绝路径穿越、绝对路径、符号链接、条目数/解压体积超限。
+- 工作区目录隔离在 `data/workspaces/<id>`；本地目录只登记不复制，删除工作区不会删除本地目标。
+
+新增 API：
+
+```text
+GET              /api/workspaces
+POST             /api/workspaces/local
+POST             /api/workspaces/git
+POST             /api/workspaces/upload
+GET/DELETE       /api/workspaces/{id}
+GET              /api/workspaces/{id}/tree
+GET              /api/workspaces/{id}/events   # SSE 进度
+```
+
+创建审计时新增 `workspace_id`、`paths`、`ignore`、`domains`、`cwes`、`tactical_packs`、`mode`、`mcp_server_ids` 字段。未选择路径时默认审计整个工作区；Git 基线下自动使用变更文件。
+
+## 降噪、多语言与知识库（M3）
+
+- **Go 引擎降噪**：包级/函数内常量折叠；`strconv.Itoa` / `FormatInt` / `FormatUint` / `FormatFloat` / `FormatBool` 视为安全整型转换；纯常量或全部数值转换的汇点直接驳回。确认级污点若没有 HTTP / RPC / CLI / Env 入口，严重度最高降为中危。
+- **推导源类型**：事实层记录污点来源（http、cli、env、file），跨函数返回值与参数继续传播；验证器把来源写入裁决，前端可见。
+- **Semgrep 多语言 Tier 0**：自动检测本机 `semgrep`，使用内嵌的 Java / Python / PHP / JS / 通用规则。非 Go 目标走 Semgrep-only 流程；Go + 其他语言混合项目会追加 Semgrep 外部假设。Semgrep 结果永远只是待复核，不升级为确认。
+- **模型语义反证**：待复核假设可交给 `fast` 模型复证；模型只能把假设标记为 `refuted` 并给出原因，不能升级为确认。输入包含规则、CWE、证据、补充上下文和裁决轨迹。
+- **战术卡知识库**：`internal/kb` 加载内嵌 YAML 与 `data/kb/*.yaml`，字段包括适用语言/框架、漏洞域、CWE、指纹、攻击模式、`falsify_checks`、`oracle_criteria` 和修复方向。创建审计时按工作区语言/框架和所选漏洞域/CWE 自动匹配，最多注入 12 张，写入任务结果和报告。
+- **审批门拆分**：高影响发现生成 `结论签收`（signoff）；混合模式绑定 MCP 节点时额外生成 `执行放行`（execution）。审批详情包含任务、位置、代码/证据上下文和动作预览。人工驳回会把该规则沉淀为进化库反模式。
+
+新增 API：
+
+```text
+GET      /api/kb/cards
+POST     /api/kb/cards
+DELETE   /api/kb/cards/{id}
+GET      /api/kb/match?languages=&frameworks=&domains=&cwes=
+```
+
+权限：`kb:read`（全部登录角色）、`kb:write`（管理员）。Semgrep 未安装时，非 Go 工作区在预检阶段明确阻断。
+
+## 报告中心与多格式导出（M4）
+
+- **结构化报告**：`internal/report` 用 `Build(res)` 从任务快照生成统一报告结构，包括安全评分（0–100，越低越差）、等级（A–E）、风险分布、优先修复 Top5、逐条发现的 CVSS 3.1、源码上下文（命中行 ±5 行）、污点路径与修复补丁建议。
+- **安全评分**：按 `严重×25 + 高危×12 + 中危×5 + 低危×1` 累加确认与待复核发现，封顶 100 后取 `100 - 总分`。任务列表与报告中心直接展示评分和等级。
+- **源码上下文**：读取目标目录下相对路径时用 `filepath.Rel` 做路径穿越防护，越界路径直接返回空上下文。
+- **多格式导出**：HTML（`html/template` 内嵌模板，自动转义）、SARIF 2.1.0、JSON、Markdown、PDF（本机 Edge / Chrome 无头打印，可用 `CANGLONG_CHROME` 覆盖二进制路径）。
+- **报告中心页**：按评分/等级一览全部任务，支持逐任务查看与导出菜单。
+
+新增 API：
+
+```text
+GET   /api/reports                                   # 报告中心索引（含评分/等级）
+GET   /api/engagements/{id}/report/export?format=    # html|json|sarif|md|pdf
+```
+
+权限：`report:read`（全部登录角色）。PDF 需要本机可用的 Edge 或 Chrome。
+
+## 商用前端与实时交互（M5）
+
+- **设计系统**：统一令牌层（间距/圆角/字体/缓动）、焦点环、滚动条、幽灵按钮悬停态，深浅主题共用同一套色阶变量。
+- **总览图表**：严重度分布横条图 + 裁决构成环形图，纯内嵌 SVG，零外部依赖；严重度沿用状态色，标签与数值直接标注，不依赖颜色单独传达。
+- **SSE 事件时间线**：`GET /api/engagements/{id}/events` 用 `text/event-stream` 推送运行中任务的事件与状态，前端实时追加到时间线并在终态自动关闭；运行中不再轮询整页。
+- **发现抽屉**：`GET /api/engagements/{id}/findings/{findingID}` 返回单条发现的结构化报告（CVSS、污点路径、源码上下文、补丁建议、模型复核），点「详情」滑出侧边抽屉，与导出报告同源。
+- **进化流水线**：阶段计数管线（原始轨迹→草稿→靶场→待审阅→已合入→已硬化→已淘汰）+ 候选统计。
+- **响应式**：≤800px 侧栏改为抽屉式（汉堡切换 `nav-open`），表格横向滚动，图表单列堆叠。
+
+新增 API：
+
+```text
+GET   /api/engagements/{id}/events            # SSE 事件时间线
+GET   /api/engagements/{id}/findings/{fid}    # 单条发现的结构化报告
+```
+
 ## 架构
+
+
 
 1. **事实层**不依赖模型。标准库解析器提取调用、赋值、return、导入和结构标记，包内做污点不动点，并沿同包普通函数与方法传递参数和返回值污点。清理函数（数值解析、`filepath.Base`、HTML 转义等）会被记录，但只有覆盖对应汇点类别时才构成安全证明。
 2. **汇点面**是覆盖账本的计数单位。每个可能接收动态数据的调用点按安全域和类别记账：`sql`、`orm`、`command`、`template`、`file`、`archive`、`http-client`、`redirect`、`server`、`hash`、`cipher`、`random`、`tls`、`secret`、`perm`、`module`。
@@ -81,10 +203,26 @@ $env:CANGLONG_LLM_TRIAGE="1"   # 可选：默认打开模型复核
 
 覆盖账本只证明“这一轮检查了哪些汇点面”。它不等价于功能测试或运行时验证；缺口需要人工补测或换用更专门的工具。
 
+## 进化
+
+完成的审计会把确认规则和驳回规则收成候选卡片，写到 `data/evolution/library.json`。卡片先去掉地址和凭据，再在固定夹具上检查召回和误报。通过的候选停在待审阅，管理员合入后才进入知识库。同一张高信号卡片被反复命中后，会生成一份尚未注册的 Go 检查器源码，不会自动加载。
+
+进化不能改策略门，也不能保存利用步骤、载荷或隐蔽探测。说明见 [docs/evolution.md](docs/evolution.md)。
+
 ## 目录
 
 ```text
 cmd/cl                 命令行与控制台
+internal/config        数据目录、控制面路径、主密钥解析
+internal/control       控制面存储接口与原子文件实现
+internal/secret        AES-256-GCM 密封与密钥掩码
+internal/policy        出站 URL 与拨号地址策略
+internal/llm           多供应商客户端、角色路由、连通测试、用量账本
+internal/bus           统一 Worker 总线、本地引擎、受控沙箱
+internal/mcp           MCP JSON-RPC、stdio/SSH/SSE/HTTP 传输、发现与白名单
+internal/workspace     本地/Git/上传工作区、预检、安全解压、SSE 进度
+internal/kb            结构化战术卡加载、匹配与持久化
+internal/semgrep       Semgrep CLI 驱动与内嵌多语言规则
 internal/facts         程序事实、跨函数污点、清理函数、govulncheck、gosec
 internal/rules         分轮假设生成
 internal/verify        确定性裁决
@@ -92,6 +230,7 @@ internal/coverage      汇点面与假设的覆盖账本
 internal/agents        多轮编排、并行执行、裁决、模型复核
 internal/memory        目标记忆图
 internal/redteam       受治理验证战役与策略门
+internal/evolution     脱敏、靶场门禁、人工合入和检查器硬化
 internal/report        证据报告
 internal/api           HTTP
 internal/web           控制台

@@ -1,0 +1,77 @@
+id: web-sqli
+name: Web SQL 注入
+description: 外部输入进入动态 SQL 字符串，或 ORM 原始查询。
+languages: java, python, php, javascript, go
+frameworks: Spring Boot, Django, Flask, Laravel, Express, Gin, GORM
+domains: injection
+cwes: CWE-89
+fingerprints: sql, query, execute, raw, where
+attack_patterns: 字符串拼接 SQL; 格式化 SQL; ORM Raw/Where 拼接
+falsify_checks: 参数是否使用占位符绑定; 是否经过数值解析; 是否只是常量查询
+oracle_criteria: 可控输入到达查询字符串; 查询参数与 SQL 文本分离
+remediation: 使用参数化查询或 ORM 绑定，不要拼接 SQL 文本。
+---
+id: ssrf
+name: SSRF 与出站请求
+description: 出站请求地址由外部输入决定。
+languages: java, python, php, javascript, go
+frameworks: Spring Boot, Django, Flask, Laravel, Express, Gin
+domains: network
+cwes: CWE-918
+fingerprints: http, fetch, request, url, dial
+attack_patterns: 用户控制 URL; 重定向到内网; 请求云元数据地址
+falsify_checks: 是否有主机允许列表; 是否限制协议; 是否阻断内网与环回
+oracle_criteria: 外部输入进入请求目标; 目标可被替换为内网地址
+remediation: 对出站地址做允许列表，拒绝内网、环回和元数据地址。
+---
+id: path-traversal
+name: 路径穿越
+description: 文件路径或压缩条目名由外部输入决定。
+languages: java, python, php, javascript, go
+frameworks: Spring Boot, Django, Flask, Laravel, Express, Gin
+domains: path
+cwes: CWE-22
+fingerprints: file, path, open, read, write, unzip
+attack_patterns: 用户控制文件名; ../ 拼接; 压缩条目名进入 Join
+falsify_checks: 是否 filepath.Base; 是否校验目标仍在根目录; 是否拒绝绝对路径
+oracle_criteria: 外部输入进入文件路径; 路径可越出预期目录
+remediation: 清理路径并确认仍在允许根目录内，拒绝 .. 与绝对路径。
+---
+id: hardcoded-secret
+name: 硬编码凭据
+description: 源码中存在可用的密钥、口令或访问令牌。
+languages: go, java, python, php, javascript
+frameworks: Spring Boot, Django, Laravel, Express, Gin
+domains: secret
+cwes: CWE-798
+fingerprints: secret, token, password, api_key, credential
+attack_patterns: 字面量密钥; 配置文件明文; 示例凭据被用于生产
+falsify_checks: 是否只是占位符; 是否来自环境变量; 是否已轮换
+oracle_criteria: 字面量长度足够且所在函数可达
+remediation: 移出源码，改为环境变量或密钥管理服务，并轮换已经泄露的值。
+---
+id: authorization-bypass
+name: 认证 / 越权
+description: 敏感操作没有鉴权或只在前端校验。
+languages: java, python, php, javascript, go
+frameworks: Spring Boot, Django, Laravel, Express, Gin
+domains: injection, network
+cwes: CWE-862, CWE-863, CWE-284
+fingerprints: auth, middleware, permission, role, tenant
+attack_patterns: 缺少鉴权中间件; 直接按 ID 读取对象; 前端隐藏而服务端不校验
+falsify_checks: 路由是否挂载鉴权中间件; 对象是否校验所属租户; 是否服务端强制
+oracle_criteria: 未授权主体可以到达敏感操作; 越权读取对象
+remediation: 在服务端对每个敏感操作和对象做统一鉴权与租户校验。
+---
+id: weak-crypto
+name: 弱密码学
+description: 使用破损算法、弱随机数或关闭证书校验。
+languages: java, python, php, javascript, go
+frameworks: Spring Boot, Django, Laravel, Express, Gin
+domains: crypto
+cwes: CWE-327, CWE-328, CWE-295, CWE-338
+fingerprints: md5, sha1, des, rc4, rand, tls, verify
+attack_patterns: MD5/SHA1 用于安全场景; math/rand 生成令牌; InsecureSkipVerify
+falsify_checks: 是否只用于非安全校验; 是否另有 CSPRNG; 是否固定证书
+oracle_criteria: 弱算法或弱随机数进入安全敏感路径
+remediation: 使用 SHA-256、专门口令哈希和 crypto/rand，开启证书校验。

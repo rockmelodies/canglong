@@ -38,6 +38,14 @@ const (
 	PermCampaignRun      = "campaign:run"
 	PermApprovalDecide   = "approval:decide"
 	PermReportRead       = "report:read"
+	PermLLMRead          = "llm:read"
+	PermLLMWrite         = "llm:write"
+	PermMCPRead          = "mcp:read"
+	PermMCPWrite         = "mcp:write"
+	PermWorkspaceRead    = "workspace:read"
+	PermWorkspaceWrite   = "workspace:write"
+	PermKBRead           = "kb:read"
+	PermKBWrite          = "kb:write"
 
 	sessionTTL = 24 * time.Hour
 	iterations = 80000
@@ -435,16 +443,16 @@ func publicOf(u storedUser) Principal {
 }
 
 func permissions(role string) []string {
-	all := []string{PermUserRead, PermUserWrite, PermEngagementRead, PermEngagementCreate, PermCampaignRun, PermApprovalDecide, PermReportRead}
+	all := []string{PermUserRead, PermUserWrite, PermEngagementRead, PermEngagementCreate, PermCampaignRun, PermApprovalDecide, PermReportRead, PermLLMRead, PermLLMWrite, PermMCPRead, PermMCPWrite, PermWorkspaceRead, PermWorkspaceWrite, PermKBRead, PermKBWrite}
 	switch role {
 	case RoleAdmin:
 		return all
 	case RoleAuditor:
-		return []string{PermEngagementRead, PermEngagementCreate, PermCampaignRun, PermReportRead}
+		return []string{PermEngagementRead, PermEngagementCreate, PermCampaignRun, PermReportRead, PermLLMRead, PermMCPRead, PermWorkspaceRead, PermWorkspaceWrite, PermKBRead}
 	case RoleReviewer:
-		return []string{PermEngagementRead, PermApprovalDecide, PermReportRead}
+		return []string{PermEngagementRead, PermApprovalDecide, PermReportRead, PermWorkspaceRead, PermKBRead}
 	case RoleViewer:
-		return []string{PermEngagementRead, PermReportRead}
+		return []string{PermEngagementRead, PermReportRead, PermWorkspaceRead, PermKBRead}
 	default:
 		return nil
 	}

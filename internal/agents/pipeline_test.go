@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,6 +141,83 @@ func status(res *model.Result, rule, fn string) string {
 		}
 	}
 	return ""
+}
+
+func TestConfirmedTaintWithoutExternalEntryIsCapped(t *testing.T) {
+	f := toFinding(
+		model.Hypothesis{RuleID: "CL005", Kind: "taint", Severity: "critical", Title: "SQL"},
+		model.Verdict{Status: "confirmed", Confidence: "high", ExternalEntry: false},
+	)
+	if f.Severity != "medium" {
+		t.Fatalf("confirmed taint without HTTP/CLI/env entry severity=%s", f.Severity)
+	}
+	f = toFinding(
+		model.Hypothesis{RuleID: "CL005", Kind: "taint", Severity: "critical", Title: "SQL"},
+		model.Verdict{Status: "confirmed", Confidence: "high", ExternalEntry: true},
+	)
+	if f.Severity != "critical" {
+		t.Fatalf("external taint severity=%s", f.Severity)
+	}
+}
+
+func TestUnsupportedLanguageIsNotCompleted(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pom.xml"), []byte("<project/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "App.java"), []byte("class App {}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 10 * time.Second, DisableExternal: true}, nil)
+	if err == nil {
+		t.Fatal("非 Go 项目不应静默成功")
+	}
+	if res == nil || res.Engagement.Status != "unsupported" {
+		t.Fatalf("status=%s err=%v", statusOf(res), err)
+	}
+	if !strings.Contains(res.Engagement.Error, "java") {
+		t.Fatal(res.Engagement.Error)
+	}
+}
+
+func TestConstantSQLAndItoaAreRejected(t *testing.T) {
+	dir := t.TempDir()
+	src := `package main
+import ("database/sql"; "os"; "os/exec"; "strconv")
+func main() {
+	db, _ := sql.Open("mysql", "local")
+	const q = "SELECT DISTINCT id FROM t"
+	db.Query(q)
+	s := "SELECT " + "1"
+	db.Query(s)
+	db.Query(strconv.Itoa(os.Getpid()))
+	exec.Command("echo", strconv.Itoa(1)).Run()
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 20 * time.Second, DisableExternal: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if (f.RuleID == "CL005" || f.RuleID == "CL006") && (f.Severity == "critical" || f.Severity == "high") {
+			t.Fatalf("噪声样本不应标成高危: %+v", f)
+		}
+	}
+	for _, v := range res.Verdicts {
+		if (v.RuleID == "CL005" || v.RuleID == "CL006") && v.Status == "confirmed" {
+			t.Fatalf("噪声样本被确认: %+v", v)
+		}
+	}
+}
+
+func statusOf(res *model.Result) string {
+	if res == nil {
+		return ""
+	}
+	return res.Engagement.Status
 }
 
 func moduleRoot(t *testing.T) string {

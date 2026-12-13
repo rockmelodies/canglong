@@ -4,6 +4,6 @@ package version
 const (
 	Name    = "canglong"
 	Product = "苍龙智能体"
-	Version = "0.1.0"
+	Version = "0.2.0"
 	Tagline = "可验证的代码审计与漏洞挖掘"
 )

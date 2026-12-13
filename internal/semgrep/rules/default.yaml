@@ -1,0 +1,101 @@
+rules:
+  - id: canglong.generic.hardcoded-secret
+    languages: [generic]
+    message: 疑似硬编码凭据或令牌
+    severity: WARNING
+    metadata:
+      cwe: "CWE-798"
+    pattern-regex: "(?i)(api[_-]?key|password|secret|token)\\s*[:=]\\s*[\"'][^\"']{8,}"
+
+  - id: canglong.java.runtime-exec
+    languages: [java]
+    message: Java Runtime.exec 接收动态参数
+    severity: ERROR
+    metadata:
+      cwe: "CWE-78"
+    pattern: Runtime.getRuntime().exec(...)
+
+  - id: canglong.java.process-builder
+    languages: [java]
+    message: Java ProcessBuilder 接收动态命令
+    severity: ERROR
+    metadata:
+      cwe: "CWE-78"
+    pattern: new ProcessBuilder(...)
+
+  - id: canglong.python.os-system
+    languages: [python]
+    message: Python os.system 接收动态参数
+    severity: ERROR
+    metadata:
+      cwe: "CWE-78"
+    pattern: os.system(...)
+
+  - id: canglong.python.subprocess-shell
+    languages: [python]
+    message: Python subprocess 使用 shell=True
+    severity: ERROR
+    metadata:
+      cwe: "CWE-78"
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+
+  - id: canglong.php.command
+    languages: [php]
+    message: PHP 命令执行函数接收动态参数
+    severity: ERROR
+    metadata:
+      cwe: "CWE-78"
+    pattern-either:
+      - pattern: system(...)
+      - pattern: exec(...)
+      - pattern: shell_exec(...)
+
+  - id: canglong.js.child-process
+    languages: [javascript, typescript]
+    message: Node.js child_process 接收动态命令
+    severity: ERROR
+    metadata:
+      cwe: "CWE-78"
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: child_process.execSync(...)
+      - pattern: require("child_process").exec(...)
+
+  - id: canglong.python.open
+    languages: [python]
+    message: Python 文件路径可能来自外部输入
+    severity: WARNING
+    metadata:
+      cwe: "CWE-22"
+    pattern: open(...)
+
+  - id: canglong.js.file-read
+    languages: [javascript, typescript]
+    message: Node.js 文件读取路径可能来自外部输入
+    severity: WARNING
+    metadata:
+      cwe: "CWE-22"
+    pattern-either:
+      - pattern: fs.readFile(...)
+      - pattern: fs.readFileSync(...)
+
+  - id: canglong.python.requests
+    languages: [python]
+    message: Python 出站请求目标可能来自外部输入
+    severity: WARNING
+    metadata:
+      cwe: "CWE-918"
+    pattern-either:
+      - pattern: requests.get(...)
+      - pattern: requests.post(...)
+
+  - id: canglong.js.fetch
+    languages: [javascript, typescript]
+    message: JavaScript 出站请求目标可能来自外部输入
+    severity: WARNING
+    metadata:
+      cwe: "CWE-918"
+    pattern: fetch(...)

@@ -8,14 +8,17 @@ func propagate(p *Program) {
 	tainted := map[string]map[string]bool{}
 	sanitized := map[string]map[string]string{}
 	dirty := map[string]map[string]bool{}
+	sourceKinds := map[string]map[string]string{}
 	returnsTainted := map[string]bool{}
 	returnsSanitized := map[string]string{}
 	returnsDirty := map[string]bool{}
+	returnsSourceKind := map[string]string{}
 	for i := range p.Funcs {
 		fn := &p.Funcs[i]
 		tainted[fn.ID] = map[string]bool{}
 		sanitized[fn.ID] = map[string]string{}
 		dirty[fn.ID] = map[string]bool{}
+		sourceKinds[fn.ID] = map[string]string{}
 		for _, prm := range fn.Params {
 			if prm.Source && prm.Name != "" {
 				tainted[fn.ID][prm.Name] = true
@@ -57,6 +60,19 @@ func propagate(p *Program) {
 		sanitized[id][name] = kind
 		return true
 	}
+	setKind := func(id, name, kind string) bool {
+		if name == "" || kind == "" {
+			return false
+		}
+		if sourceKinds[id] == nil {
+			sourceKinds[id] = map[string]string{}
+		}
+		if sourceKinds[id][name] == kind {
+			return false
+		}
+		sourceKinds[id][name] = kind
+		return true
+	}
 
 	for iter := 0; iter < 12; iter++ {
 		changed := false
@@ -65,6 +81,10 @@ func propagate(p *Program) {
 			for _, fl := range flows[fn.ID] {
 				carries := fl.Source || anyIdent(fl.RhsIdents, tainted[fn.ID])
 				san := fl.Sanitizer
+				kind := fl.SourceKind
+				if kind == "" {
+					kind = firstKind(fl.RhsIdents, sourceKinds[fn.ID])
+				}
 				if fl.CallLocal != "" || (fl.CallRecv != "" && fl.CallSel != "") {
 					if callee := p.Callee(fn.Pkg, fl.CallLocal, fl.CallRecv, fl.CallSel); callee != nil {
 						if returnsTainted[callee.ID] {
@@ -73,6 +93,9 @@ func propagate(p *Program) {
 						if san == "" {
 							san = returnsSanitized[callee.ID]
 						}
+						if kind == "" {
+							kind = returnsSourceKind[callee.ID]
+						}
 					}
 				}
 				if !carries {
@@ -80,6 +103,9 @@ func propagate(p *Program) {
 				}
 				for _, lhs := range fl.Lhs {
 					changed = mark(tainted, fn.ID, lhs) || changed
+					if kind != "" {
+						changed = setKind(fn.ID, lhs, kind) || changed
+					}
 					if san != "" {
 						changed = setSan(fn.ID, lhs, san) || changed
 					} else {
@@ -90,6 +116,10 @@ func propagate(p *Program) {
 			for _, ret := range returns[fn.ID] {
 				carries := ret.Source || anyIdent(ret.Idents, tainted[fn.ID])
 				san := ret.Sanitizer
+				kind := ret.SourceKind
+				if kind == "" {
+					kind = firstKind(ret.Idents, sourceKinds[fn.ID])
+				}
 				if ret.CallLocal != "" || (ret.CallRecv != "" && ret.CallSel != "") {
 					if callee := p.Callee(fn.Pkg, ret.CallLocal, ret.CallRecv, ret.CallSel); callee != nil {
 						if returnsTainted[callee.ID] {
@@ -98,6 +128,9 @@ func propagate(p *Program) {
 						if san == "" {
 							san = returnsSanitized[callee.ID]
 						}
+						if kind == "" {
+							kind = returnsSourceKind[callee.ID]
+						}
 					}
 				}
 				if !carries {
@@ -105,6 +138,10 @@ func propagate(p *Program) {
 				}
 				if !returnsTainted[fn.ID] {
 					returnsTainted[fn.ID] = true
+					changed = true
+				}
+				if kind != "" && returnsSourceKind[fn.ID] == "" {
+					returnsSourceKind[fn.ID] = kind
 					changed = true
 				}
 				if san != "" {
@@ -134,6 +171,9 @@ func propagate(p *Program) {
 				carries := argCarries(c.FuncID, arg, tainted)
 				if carries {
 					changed = mark(tainted, callee.ID, name) || changed
+					if k := argSourceKind(c.FuncID, arg, sourceKinds); k != "" {
+						changed = setKind(callee.ID, name, k) || changed
+					}
 				}
 				if s := argSanitizer(c.FuncID, arg, sanitized, dirty); s != "" {
 					changed = setSan(callee.ID, name, s) || changed
@@ -158,6 +198,9 @@ func propagate(p *Program) {
 		c := &p.Calls[i]
 		for j := range c.Args {
 			c.Args[j].Tainted = argCarries(c.FuncID, c.Args[j], tainted)
+			if k := argSourceKind(c.FuncID, c.Args[j], sourceKinds); k != "" {
+				c.Args[j].SourceKind = k
+			}
 			if s := argSanitizer(c.FuncID, c.Args[j], sanitized, dirty); s != "" {
 				c.Args[j].Sanitized = true
 				if c.Args[j].Sanitizer == "" {
@@ -205,6 +248,22 @@ func anyIdent(ids []string, set map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+func firstKind(ids []string, kinds map[string]string) string {
+	for _, id := range ids {
+		if k := kinds[id]; k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+func argSourceKind(funcID string, arg Arg, kinds map[string]map[string]string) string {
+	if arg.SourceKind != "" {
+		return arg.SourceKind
+	}
+	return firstKind(arg.Idents, kinds[funcID])
 }
 
 // markReachable 从 main、init、HTTP 处理函数和路由注册点做可达性闭包。

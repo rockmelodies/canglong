@@ -44,14 +44,15 @@ type Func struct {
 }
 
 type Arg struct {
-	Index     int
-	Kind      string
-	Text      string
-	Const     bool
-	Idents    []string
-	Tainted   bool
-	Sanitized bool
-	Sanitizer string
+	Index      int
+	Kind       string
+	Text       string
+	Const      bool
+	Idents     []string
+	Tainted    bool
+	Sanitized  bool
+	Sanitizer  string
+	SourceKind string
 }
 
 type Call struct {
@@ -70,27 +71,29 @@ type Call struct {
 }
 
 type Flow struct {
-	FuncID    string
-	Lhs       []string
-	RhsIdents []string
-	Source    bool
-	Sanitized bool
-	Sanitizer string
-	CallLocal string
-	CallRecv  string
-	CallSel   string
+	FuncID     string
+	Lhs        []string
+	RhsIdents  []string
+	Source     bool
+	SourceKind string
+	Sanitized  bool
+	Sanitizer  string
+	CallLocal  string
+	CallRecv   string
+	CallSel    string
 }
 
 // Return 记录 return 表达式，供函数返回值污点摘要使用。
 type Return struct {
-	FuncID    string
-	Idents    []string
-	Source    bool
-	Sanitized bool
-	Sanitizer string
-	CallLocal string
-	CallRecv  string
-	CallSel   string
+	FuncID     string
+	Idents     []string
+	Source     bool
+	SourceKind string
+	Sanitized  bool
+	Sanitizer  string
+	CallLocal  string
+	CallRecv   string
+	CallSel    string
 }
 
 // Surface 是一个可能接收外部数据的汇点位置，覆盖账本用它和假设数量对账。

@@ -29,6 +29,9 @@ func TestSignoffWaitsForApproval(t *testing.T) {
 	if len(approvals) != 1 || approvals[0].Status != "pending" {
 		t.Fatalf("审批 = %+v", approvals)
 	}
+	if approvals[0].Kind != "signoff" || approvals[0].Location != "main.go:0" {
+		t.Fatalf("signoff metadata = %+v", approvals[0])
+	}
 	res := &model.Result{Findings: []model.Finding{f}, Approvals: approvals, Campaign: camp}
 	var signoff string
 	for _, step := range camp.Steps {
@@ -46,5 +49,25 @@ func TestSignoffWaitsForApproval(t *testing.T) {
 	res.Approvals[0].Comment = "同意记录，不执行"
 	if err := Advance(res, signoff); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExecutionApprovalRequiresMCPBinding(t *testing.T) {
+	f := model.Finding{ID: "f1", RuleID: "CL006", Title: "命令执行", Severity: "high", Status: "confirmed", File: "main.go"}
+	_, approvals := BuildWithOptions([]model.Finding{f}, true)
+	if len(approvals) != 2 {
+		t.Fatalf("approvals=%+v", approvals)
+	}
+	var signoff, execution bool
+	for _, a := range approvals {
+		if a.Kind == "signoff" {
+			signoff = true
+		}
+		if a.Kind == "execution" && a.ActionPreview != "" {
+			execution = true
+		}
+	}
+	if !signoff || !execution {
+		t.Fatalf("approvals=%+v", approvals)
 	}
 }

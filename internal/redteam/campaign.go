@@ -4,6 +4,7 @@ package redteam
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/canglong/canglong/internal/model"
@@ -33,8 +34,15 @@ func Allow(kind string) error {
 	}
 }
 
-// Build 只接收已经确认的发现。高影响项在签收前保持待审批。
+// Build keeps the existing behavior: high-impact findings require sign-off.
 func Build(findings []model.Finding) (*model.Campaign, []model.Approval) {
+	return BuildWithOptions(findings, false)
+}
+
+// BuildWithOptions can additionally create execution approvals when the task
+// is bound to MCP nodes. Execution approvals only cover controlled sandbox or
+// MCP verification; they never authorize payloads or exploitation.
+func BuildWithOptions(findings []model.Finding, allowExecution bool) (*model.Campaign, []model.Approval) {
 	c := &model.Campaign{ID: model.NewID("camp_")}
 	var approvals []model.Approval
 	for _, f := range findings {
@@ -42,18 +50,30 @@ func Build(findings []model.Finding) (*model.Campaign, []model.Approval) {
 			continue
 		}
 		needs := f.Severity == "high" || f.Severity == "critical"
-		var approvalID string
+		var signoffID string
 		if needs {
-			a := model.Approval{
-				ID:        model.NewID("ap_"),
-				FindingID: f.ID,
-				Title:     f.Title,
-				Severity:  f.Severity,
-				Status:    "pending",
-				Reason:    "高影响发现进入签收前需要人工裁决。本步骤不生成、不执行攻击载荷。",
+			title := f.Title
+			if title == "" {
+				title = f.RuleID
 			}
-			approvals = append(approvals, a)
-			approvalID = a.ID
+			signoff := model.Approval{
+				ID: model.NewID("ap_"), FindingID: f.ID, Kind: "signoff", FindingTitle: title,
+				Title: title, Severity: f.Severity, Status: "pending",
+				Location: fmt.Sprintf("%s:%d", f.File, f.Line), Context: clip(f.Evidence, 300),
+				ActionPreview: "记录人类裁决并签收；不触发任何执行动作。",
+				Reason:        "高影响发现进入签收前需要人工裁决。本步骤不生成、不执行攻击载荷。",
+			}
+			approvals = append(approvals, signoff)
+			signoffID = signoff.ID
+			if allowExecution {
+				approvals = append(approvals, model.Approval{
+					ID: model.NewID("ap_"), FindingID: f.ID, Kind: "execution", FindingTitle: title,
+					Title: title, Severity: f.Severity, Status: "pending",
+					Location: fmt.Sprintf("%s:%d", f.File, f.Line), Context: clip(f.Evidence, 300),
+					ActionPreview: "允许在受控沙箱或已启用的 MCP / Hermes 节点执行验证动作；不生成载荷、不横向移动。",
+					Reason:        "执行放行只覆盖受控验证，仍需结论签收。",
+				})
+			}
 		}
 		steps := []model.Step{
 			{ID: model.NewID("st_"), FindingID: f.ID, Phase: "证据", Title: "复核验证轨迹", Kind: "evidence", Status: "pending"},
@@ -61,14 +81,23 @@ func Build(findings []model.Finding) (*model.Campaign, []model.Approval) {
 			{ID: model.NewID("st_"), FindingID: f.ID, Phase: "修复", Title: "附上修复建议", Kind: "remediate", Status: "pending"},
 			{ID: model.NewID("st_"), FindingID: f.ID, Phase: "签收", Title: "人工签收", Kind: "signoff", Status: "pending", NeedsApproval: needs},
 		}
-		if approvalID != "" {
-			steps[3].Detail = "等待审批 " + approvalID
+		if signoffID != "" {
+			steps[3].Detail = "等待签收审批 " + signoffID
 		} else {
 			steps[3].Detail = "影响等级低于高，签收只做记录"
 		}
 		c.Steps = append(c.Steps, steps...)
 	}
 	return c, approvals
+}
+
+func clip(s string, n int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 // Advance 执行战役中的一个已允许步骤。
@@ -159,8 +188,9 @@ func find(res *model.Result, id string) *model.Finding {
 
 func approvalFor(res *model.Result, findingID string) *model.Approval {
 	for i := range res.Approvals {
-		if res.Approvals[i].FindingID == findingID {
-			return &res.Approvals[i]
+		a := &res.Approvals[i]
+		if a.FindingID == findingID && (a.Kind == "signoff" || a.Kind == "") {
+			return a
 		}
 	}
 	return nil

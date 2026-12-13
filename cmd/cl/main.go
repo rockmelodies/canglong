@@ -13,10 +13,20 @@ import (
 	"github.com/canglong/canglong/internal/agents"
 	"github.com/canglong/canglong/internal/api"
 	"github.com/canglong/canglong/internal/auth"
+	"github.com/canglong/canglong/internal/bus"
+	"github.com/canglong/canglong/internal/config"
+	"github.com/canglong/canglong/internal/control"
+	"github.com/canglong/canglong/internal/evolution"
+	"github.com/canglong/canglong/internal/facts"
+	"github.com/canglong/canglong/internal/kb"
+	"github.com/canglong/canglong/internal/llm"
+	"github.com/canglong/canglong/internal/mcp"
 	"github.com/canglong/canglong/internal/model"
 	"github.com/canglong/canglong/internal/reason"
+	"github.com/canglong/canglong/internal/secret"
 	"github.com/canglong/canglong/internal/store"
 	"github.com/canglong/canglong/internal/version"
+	"github.com/canglong/canglong/internal/workspace"
 )
 
 func main() {
@@ -79,9 +89,47 @@ func cmdServe(args []string) int {
 		fmt.Printf("已创建管理员 admin，初始口令：%s\n", password)
 		_ = os.WriteFile(filepath.Join(*data, "initial-admin.txt"), []byte(password+"\n"), 0o600)
 	}
-	llm, modelName := reasonerFromEnv()
+	fallback, modelName := reasonerFromEnv()
 	triage := os.Getenv("CANGLONG_LLM_TRIAGE") == "1"
-	srv := api.New(st, users, llm, modelName, api.SamplePath(), triage)
+	ctrl, vault, reg, meter, err := openControlPlane(*data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	router := reason.NewRouter(reg, meter, fallback)
+	registry := bus.NewRegistry()
+	registry.Register(bus.NewLocalWorker())
+	if image := os.Getenv("CANGLONG_SANDBOX_IMAGE"); image != "" {
+		registry.Register(bus.NewSandboxWorker(image))
+	}
+	mcpManager := mcp.NewManager(ctrl, vault)
+	workspaceManager, err := workspace.Open(*data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	kbLibrary, err := kb.Open(*data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	healthCtx, healthCancel := context.WithCancel(context.Background())
+	defer func() {
+		healthCancel()
+		mcpManager.Close()
+	}()
+	mcpManager.StartHealthLoop(healthCtx, time.Minute)
+	srv := api.New(st, users, router, modelName, api.SamplePath(), triage)
+	srv.SetLLM(reg, meter)
+	srv.SetMCP(mcpManager, registry)
+	srv.SetWorkspace(workspaceManager)
+	srv.SetKB(kbLibrary)
+	if evo, err := evolution.Open(filepath.Join(*data, "evolution", "library.json")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	} else {
+		srv.SetEvolution(evo)
+	}
 	fmt.Printf("%s %s 正在监听 http://%s\n", version.Product, version.Version, *addr)
 	if err := srv.Listen(*addr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -114,17 +162,34 @@ func cmdAudit(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	llm, _ := reasonerFromEnv()
+	fallback, _ := reasonerFromEnv()
+	_, _, reg, meter, err := openControlPlane(*data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	router := reason.NewRouter(reg, meter, fallback)
+	var modelReasoner reason.Reasoner = router
+	if fallback == nil && !reg.Configured(context.Background()) {
+		modelReasoner = nil
+	}
 	res, err := agents.Run(context.Background(), agents.Request{
 		Name: *name, Target: *path, Budget: time.Duration(*budget) * time.Second,
 		MaxRounds: *rounds, IncludeTests: *tests, EnableGosec: *gosec, EnableVulncheck: *vuln,
-		EnableTriage: *triage, Reasoner: llm,
+		EnableTriage: *triage, Languages: sniffLanguages(*path), Reasoner: modelReasoner,
 	}, func(snap *model.Result) {
 		fmt.Fprintf(os.Stderr, "\r阶段 %-12s", snap.Engagement.Stage)
 	})
 	fmt.Fprintln(os.Stderr)
 	if res != nil {
 		st.Save(res)
+		if res.Engagement.Status == "completed" {
+			if evo, evoErr := evolution.Open(filepath.Join(*data, "evolution", "library.json")); evoErr == nil {
+				if _, ierr := evo.Ingest(res); ierr != nil {
+					fmt.Fprintln(os.Stderr, ierr)
+				}
+			}
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -177,6 +242,30 @@ func sev(s string) string {
 	default:
 		return "信息"
 	}
+}
+
+func openControlPlane(dataDir string) (*control.FileStore, *secret.Vault, *llm.Registry, *llm.Meter, error) {
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	ctrl, err := control.Open(cfg.ControlPath)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	vault, err := secret.NewVault(cfg.MasterKey)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return ctrl, vault, llm.NewRegistry(ctrl, vault), llm.NewMeter(ctrl), nil
+}
+
+func sniffLanguages(path string) []string {
+	profile, err := facts.Sniff(path)
+	if err != nil {
+		return nil
+	}
+	return profile.Languages
 }
 
 func reasonerFromEnv() (reason.Reasoner, string) {

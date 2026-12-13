@@ -7,6 +7,74 @@ import (
 	"testing"
 )
 
+func TestPathSelectionAndIgnore(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.go", "b.go", "a_test.go", filepath.Join("skip", "c.go")} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("package main\nfunc f(){}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prog, err := Extract(context.Background(), dir, Options{Paths: []string{"a.go"}})
+	if err != nil || len(prog.Files) != 1 {
+		t.Fatalf("paths files=%d err=%v", len(prog.Files), err)
+	}
+	prog, err = Extract(context.Background(), dir, Options{Ignore: []string{"**/*_test.go", "skip/**"}})
+	if err != nil || len(prog.Files) != 2 {
+		t.Fatalf("ignore files=%d err=%v", len(prog.Files), err)
+	}
+}
+
+func TestConstFoldingAndSafeIntegerConversion(t *testing.T) {
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"database/sql"
+	"net/http"
+	"strconv"
+)
+
+const table = "users"
+const query = "SELECT * FROM " + table
+
+func handler(db *sql.DB, r *http.Request) {
+	name := r.URL.Query().Get("n")
+	db.Query(query)
+	db.Query("SELECT * FROM users WHERE n = " + strconv.Itoa(len(name)))
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := Extract(context.Background(), dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var constQuery, numericSafe bool
+	for i := range prog.Calls {
+		c := &prog.Calls[i]
+		if c.Category != "sql" || len(c.Args) == 0 {
+			continue
+		}
+		if c.Args[0].Const {
+			constQuery = true
+		}
+		if c.Args[0].Sanitizer == "strconv" || c.Args[0].Sanitized {
+			numericSafe = true
+		}
+	}
+	if !constQuery {
+		t.Fatal("package const concatenation should fold to a constant SQL argument")
+	}
+	if !numericSafe {
+		t.Fatal("strconv.Itoa should mark the concatenated SQL argument as sanitized")
+	}
+}
+
 func TestTaintReturnFlowAndSanitizer(t *testing.T) {
 	dir := t.TempDir()
 	src := `package main

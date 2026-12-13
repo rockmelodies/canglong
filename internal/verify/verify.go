@@ -142,11 +142,16 @@ func taint(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict 
 		v.Trace = []string{"汇点参数索引越界，无法裁决"}
 		return v
 	}
-	if allConst(args) {
+	if allConst(args) || onlyNumeric(args) {
 		v.Status = "rejected"
 		v.Confidence = "high"
 		v.Reachable, _ = reachable(p, h.FuncID)
-		v.Trace = []string{"汇点参数全部为常量，数据流条件不可满足，驳回"}
+		if onlyNumeric(args) && !allConst(args) {
+			v.Sanitized = true
+			v.Trace = []string{"汇点参数只来自数值转换或常量，不能构成字符串注入，驳回"}
+		} else {
+			v.Trace = []string{"汇点参数全部为常量，数据流条件不可满足，驳回"}
+		}
 		return v
 	}
 	ok, fn := reachable(p, h.FuncID)
@@ -154,18 +159,24 @@ func taint(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict 
 
 	hot := false
 	uncovered := false
+	sourceKind := ""
 	var sanitizers []string
 	for _, a := range args {
 		if !(a.Tainted || a.Kind == "source") {
 			continue
 		}
 		hot = true
+		if sourceKind == "" {
+			sourceKind = a.SourceKind
+		}
 		if s := sanitizerCovers(h.RuleID, a.Sanitizer); s != "" {
 			sanitizers = append(sanitizers, s)
 		} else {
 			uncovered = true
 		}
 	}
+	v.SourceKind = sourceKind
+	v.ExternalEntry = sourceKind == "http" || sourceKind == "cli" || sourceKind == "env"
 	if hot && !uncovered && len(sanitizers) > 0 {
 		v.Status = "rejected"
 		v.Confidence = "high"
@@ -248,12 +259,30 @@ func selected(c *facts.Call, indexes []int) []facts.Arg {
 }
 
 func allConst(args []facts.Arg) bool {
+	if len(args) == 0 {
+		return false
+	}
 	for _, a := range args {
 		if !a.Const {
 			return false
 		}
 	}
 	return true
+}
+
+// onlyNumeric 表示非常量参数都经过 strconv 的数值转换。纯数字不能当作注入字符串。
+func onlyNumeric(args []facts.Arg) bool {
+	saw := false
+	for _, a := range args {
+		if a.Const {
+			continue
+		}
+		if a.Sanitizer != "strconv" {
+			return false
+		}
+		saw = true
+	}
+	return saw
 }
 
 func hotArgs(args []facts.Arg) bool {

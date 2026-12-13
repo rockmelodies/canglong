@@ -1,0 +1,14 @@
+case_id: go-sqli-001
+severity: P0
+language: go
+repo_snapshot: vulnerable
+patched_snapshot: patched
+network_mode: none
+timeout_sec: 30
+memory_mb: 512
+expected_findings:
+  - cwe: CWE-89
+    file: internal/repo/user.go
+    symbol: FindByFilter
+    line_start: 1
+    line_end: 40

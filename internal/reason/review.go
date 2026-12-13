@@ -94,7 +94,7 @@ func parseAdvisory(content, modelName string) (model.Advisory, error) {
 		return model.Advisory{}, err
 	}
 	rationale := strings.TrimSpace(raw.Rationale)
-	if rationale == "" || unsafeText(rationale) {
+	if rationale == "" || UnsafeText(rationale) {
 		return model.Advisory{}, fmt.Errorf("模型输出已丢弃")
 	}
 	if len([]rune(rationale)) > 600 {

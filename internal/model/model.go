@@ -6,12 +6,24 @@ package model
 // MaxRounds 控制编排轮次：第一轮只跑高信号规则，后续轮次再展开启发式规则。
 // EnableTriage 打开模型复核对，模型只补充意见，不改变验证器裁决。
 type Options struct {
-	BudgetSeconds   int  `json:"budget_seconds"`
-	MaxRounds       int  `json:"max_rounds,omitempty"`
-	IncludeTests    bool `json:"include_tests"`
-	EnableGosec     bool `json:"enable_gosec"`
-	EnableVulncheck bool `json:"enable_vulncheck"`
-	EnableTriage    bool `json:"enable_triage,omitempty"`
+	BudgetSeconds   int      `json:"budget_seconds"`
+	MaxRounds       int      `json:"max_rounds,omitempty"`
+	IncludeTests    bool     `json:"include_tests"`
+	EnableGosec     bool     `json:"enable_gosec"`
+	EnableVulncheck bool     `json:"enable_vulncheck"`
+	EnableTriage    bool     `json:"enable_triage,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	WorkspaceID     string   `json:"workspace_id,omitempty"`
+	Paths           []string `json:"paths,omitempty"`
+	Ignore          []string `json:"ignore,omitempty"`
+	Domains         []string `json:"domains,omitempty"`
+	CWEs            []string `json:"cwes,omitempty"`
+	TacticalPacks   []string `json:"tactical_packs,omitempty"`
+	MCPServerIDs    []string `json:"mcp_server_ids,omitempty"`
+	LLMProviderID   string   `json:"llm_provider_id,omitempty"`
+	ChangedOnly     bool     `json:"changed_only,omitempty"`
+	Languages       []string `json:"languages,omitempty"`
+	TacticalCards   []TacticalCard `json:"tactical_cards,omitempty"`
 }
 
 // Engagement 是一次面向目标代码的审计任务。
@@ -80,15 +92,17 @@ type Hypothesis struct {
 
 // Verdict 是验证器对单条假设的确定性裁决。
 type Verdict struct {
-	ID           string   `json:"id"`
-	HypothesisID string   `json:"hypothesis_id"`
-	RuleID       string   `json:"rule_id"`
-	FuncName     string   `json:"func_name,omitempty"`
-	Status       string   `json:"status"` // confirmed, likely, rejected, blocked
-	Confidence   string   `json:"confidence,omitempty"` // high, medium, low
-	Reachable    bool     `json:"reachable"`
-	Sanitized    bool     `json:"sanitized,omitempty"`
-	Trace        []string `json:"trace"`
+	ID            string   `json:"id"`
+	HypothesisID  string   `json:"hypothesis_id"`
+	RuleID        string   `json:"rule_id"`
+	FuncName      string   `json:"func_name,omitempty"`
+	Status        string   `json:"status"` // confirmed, likely, rejected, blocked
+	Confidence    string   `json:"confidence,omitempty"` // high, medium, low
+	Reachable     bool     `json:"reachable"`
+	Sanitized     bool     `json:"sanitized,omitempty"`
+	SourceKind    string   `json:"source_kind,omitempty"`
+	ExternalEntry bool     `json:"external_entry,omitempty"`
+	Trace         []string `json:"trace"`
 }
 
 // Finding 是裁决通过后才允许出现的发现。
@@ -110,9 +124,28 @@ type Finding struct {
 	Fingerprint string    `json:"fingerprint,omitempty"`
 	Round       int       `json:"round,omitempty"`
 	Reachable   bool      `json:"reachable"`
+	ExternalEntry bool    `json:"external_entry,omitempty"`
+	SourceKind  string    `json:"source_kind,omitempty"`
 	Trace       []string  `json:"trace,omitempty"`
 	GoalID      string    `json:"goal_id,omitempty"`
 	Advisory    *Advisory `json:"advisory,omitempty"`
+}
+
+// TacticalCard is a matched knowledge-base card. It guides the audit and is
+// shown in the report; it never changes a deterministic verdict.
+type TacticalCard struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Description    string   `json:"description,omitempty"`
+	Languages      []string `json:"languages,omitempty"`
+	Frameworks     []string `json:"frameworks,omitempty"`
+	Domains        []string `json:"domains,omitempty"`
+	CWEs           []string `json:"cwes,omitempty"`
+	Fingerprints   []string `json:"fingerprints,omitempty"`
+	AttackPatterns []string `json:"attack_patterns,omitempty"`
+	FalsifyChecks  []string `json:"falsify_checks,omitempty"`
+	OracleCriteria []string `json:"oracle_criteria,omitempty"`
+	Remediation    string   `json:"remediation,omitempty"`
 }
 
 // Advisory 是模型对发现的复核意见。它不改变验证器的裁决。
@@ -159,14 +192,19 @@ type Round struct {
 
 // Approval 是高影响动作前的人工审批门。
 type Approval struct {
-	ID        string `json:"id"`
-	FindingID string `json:"finding_id"`
-	Title     string `json:"title"`
-	Severity  string `json:"severity"`
-	Status    string `json:"status"` // pending, approved, rejected
-	Reason    string `json:"reason"`
-	Comment   string `json:"comment,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
+	ID            string `json:"id"`
+	FindingID     string `json:"finding_id"`
+	Kind          string `json:"kind"` // signoff, execution
+	FindingTitle  string `json:"finding_title,omitempty"`
+	Title         string `json:"title"`
+	Severity      string `json:"severity"`
+	Location      string `json:"location,omitempty"`
+	Context       string `json:"context,omitempty"`
+	ActionPreview string `json:"action_preview,omitempty"`
+	Status        string `json:"status"` // pending, approved, rejected
+	Reason        string `json:"reason"`
+	Comment       string `json:"comment,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
 }
 
 // Step 是受治理战役中的一步。Kind 受策略约束，利用类动作会被拒绝。
@@ -243,9 +281,10 @@ type Result struct {
 	Findings       []Finding    `json:"findings"`
 	Approvals      []Approval   `json:"approvals"`
 	Campaign       *Campaign    `json:"campaign,omitempty"`
-	Coverage       []Coverage   `json:"coverage,omitempty"`
-	Rounds         []Round      `json:"rounds,omitempty"`
-	Memory         MemoryGraph  `json:"memory"`
+	Coverage       []Coverage    `json:"coverage,omitempty"`
+	Rounds         []Round       `json:"rounds,omitempty"`
+	TacticalCards  []TacticalCard `json:"tactical_cards,omitempty"`
+	Memory         MemoryGraph   `json:"memory"`
 	Events         []Event      `json:"events"`
 	Stats          Stats        `json:"stats"`
 	ReportMarkdown string       `json:"report_markdown,omitempty"`
@@ -267,6 +306,8 @@ type Summary struct {
 	Uncovered  int     `json:"uncovered"`
 	Precision  float64 `json:"precision"`
 	DurationMS int64   `json:"duration_ms"`
+	Score      int     `json:"score"`
+	Grade      string  `json:"grade"`
 	OwnerID    string  `json:"owner_id,omitempty"`
 	Owner      string  `json:"owner,omitempty"`
 	Team       string  `json:"team,omitempty"`

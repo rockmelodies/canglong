@@ -74,7 +74,7 @@ func (o OpenAI) Remediate(ctx context.Context, f model.Finding) (string, error) 
 		return "", fmt.Errorf("模型没有返回内容")
 	}
 	text := strings.TrimSpace(doc.Choices[0].Message.Content)
-	if text == "" || unsafeText(text) {
+	if text == "" || UnsafeText(text) {
 		return "", fmt.Errorf("模型输出已丢弃")
 	}
 	return text, nil
@@ -92,7 +92,8 @@ func endpoint(base string) string {
 	}
 }
 
-func unsafeText(s string) bool {
+// UnsafeText 判断模型输出是否含有不能保留的攻击文本。
+func UnsafeText(s string) bool {
 	l := strings.ToLower(s)
 	for _, w := range []string{"reverse shell", "meterpreter", "webshell", "/bin/sh", "payload", "exploit", "poc"} {
 		if strings.Contains(l, w) {

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/canglong/canglong/internal/model"
+	"github.com/canglong/canglong/internal/report"
 )
 
 type Store struct {
@@ -93,12 +94,14 @@ func (s *Store) List() []model.Summary {
 	defer s.mu.Unlock()
 	out := make([]model.Summary, 0, len(s.items))
 	for _, res := range s.items {
+		score := report.Score(res)
 		out = append(out, model.Summary{
 			ID: res.Engagement.ID, Name: res.Engagement.Name, Target: res.Engagement.Target,
 			Status: res.Engagement.Status, Stage: res.Engagement.Stage, UpdatedAt: res.Engagement.UpdatedAt,
 			Confirmed: res.Stats.Confirmed, Likely: res.Stats.Likely, Rejected: res.Stats.Rejected,
 			Findings: res.Stats.Findings, Rounds: res.Stats.Rounds, Uncovered: res.Stats.Uncovered,
 			Precision: res.Stats.Precision, DurationMS: res.Stats.DurationMS,
+			Score: score, Grade: report.Grade(score),
 			OwnerID: res.Engagement.OwnerID, Owner: res.Engagement.Owner, Team: res.Engagement.Team,
 		})
 	}

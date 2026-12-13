@@ -24,6 +24,7 @@ import (
 	"github.com/canglong/canglong/internal/redteam"
 	"github.com/canglong/canglong/internal/report"
 	"github.com/canglong/canglong/internal/rules"
+	"github.com/canglong/canglong/internal/semgrep"
 	"github.com/canglong/canglong/internal/verify"
 )
 
@@ -40,6 +41,18 @@ type Request struct {
 	EnableVulncheck bool
 	EnableTriage    bool
 	DisableExternal bool
+	Mode            string
+	WorkspaceID     string
+	Paths           []string
+	Ignore          []string
+	Domains         []string
+	CWEs            []string
+	TacticalPacks   []string
+	MCPServerIDs    []string
+	LLMProviderID   string
+	ChangedOnly     bool
+	Languages       []string
+	Cards           []model.TacticalCard
 	Reasoner        reason.Reasoner
 }
 
@@ -89,6 +102,18 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 				EnableGosec:     req.EnableGosec,
 				EnableVulncheck: req.EnableVulncheck,
 				EnableTriage:    req.EnableTriage,
+				Mode:            req.Mode,
+				WorkspaceID:     req.WorkspaceID,
+				Paths:           req.Paths,
+				Ignore:          req.Ignore,
+				Domains:         req.Domains,
+				CWEs:            req.CWEs,
+				TacticalPacks:   req.TacticalPacks,
+				MCPServerIDs:    req.MCPServerIDs,
+				LLMProviderID:   req.LLMProviderID,
+				ChangedOnly:     req.ChangedOnly,
+				Languages:       req.Languages,
+				TacticalCards:   req.Cards,
 			},
 		},
 	}
@@ -100,15 +125,38 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 			publish(res, onUpdate)
 		}
 	}()
+	res.TacticalCards = append([]model.TacticalCard(nil), req.Cards...)
+	ctx = reason.WithEngagement(ctx, res.Engagement.ID)
+	ctx = reason.WithCards(ctx, req.Cards)
 
 	addEvent(res, "orchestrator", "extract", "stage.start", "开始提取程序事实")
 	publish(res, onUpdate)
 
-	prog, err := facts.Extract(ctx, req.Target, facts.Options{IncludeTests: req.IncludeTests})
+	prog, err := facts.Extract(ctx, req.Target, facts.Options{IncludeTests: req.IncludeTests, Paths: req.Paths, Ignore: req.Ignore})
 	if err != nil {
 		return fail(res, err, onUpdate), err
 	}
 	res.Summary = summarize(prog)
+	if res.Summary.Files == 0 {
+		profile, sniffErr := facts.Sniff(req.Target)
+		if sniffErr != nil {
+			return fail(res, sniffErr, onUpdate), sniffErr
+		}
+		if !profile.Has("go") {
+			if semgrep.Available() {
+				hits, note, serr := semgrep.Run(ctx, req.Target, req.Paths, req.Ignore)
+				if serr != nil {
+					return fail(res, serr, onUpdate), serr
+				}
+				if len(hits) == 0 && note != "" && !strings.Contains(note, "未发现匹配项") {
+					return unsupported(res, note, onUpdate)
+				}
+				return runSemgrepOnly(ctx, req, res, profile, hits, note, maxRounds, started, onUpdate)
+			}
+			return unsupported(res, profile.Advice(), onUpdate)
+		}
+		return fail(res, fmt.Errorf("%s", profile.Advice()), onUpdate), fmt.Errorf("%s", profile.Advice())
+	}
 	addEvent(res, "extractor", "extract", "stage.end", fmt.Sprintf("文件 %d，函数 %d，调用 %d，危险汇点面 %d", res.Summary.Files, res.Summary.Funcs, res.Summary.Calls, len(prog.Surfaces)))
 	if ctx.Err() != nil {
 		return checkpoint(res, started, onUpdate), nil
@@ -135,12 +183,27 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 				addEvent(res, "supply", "external", "tool", note)
 			}
 		}
+		if semgrep.Available() && hasNonGo(req.Languages) {
+			hits, note, _ := semgrep.Run(ctx, req.Target, req.Paths, req.Ignore)
+			external = append(external, hits...)
+			if note != "" {
+				res.Summary.Notes = append(res.Summary.Notes, note)
+				addEvent(res, "semgrep", "external", "tool", note)
+			}
+		} else if hasNonGo(req.Languages) {
+			note := "检测到非 Go 语言，但未安装 semgrep，只分析 Go 文件"
+			res.Summary.Notes = append(res.Summary.Notes, note)
+			addEvent(res, "semgrep", "external", "tool", note)
+		}
 	}
 
 	res.Engagement.Stage = "plan"
-	goals := plan(prog)
+	goals := plan(prog, req.Domains, req.CWEs)
 	if len(external) > 0 && !hasDomain(goals, "supply") {
 		goals = append(goals, model.Goal{ID: "goal_supply", Domain: "supply", Title: "供应链", Brief: "外部确定性工具给出的依赖与扫描假设", Status: "open"})
+	}
+	if hasExternalSource(external, "semgrep") && !hasDomain(goals, "semgrep") {
+		goals = append(goals, model.Goal{ID: "goal_semgrep", Domain: "semgrep", Title: "多语言外部假设", Brief: "Semgrep 规则命中，只作为待复核假设", Status: "open"})
 	}
 	res.Goals = goals
 	addEvent(res, "planner", "plan", "stage.end", fmt.Sprintf("下发 %d 个领域目标，最多 %d 轮编排", len(goals), maxRounds))
@@ -153,12 +216,27 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 		dag.Add(model.Node{ID: g.ID, Kind: "goal", GoalID: g.ID, Title: g.Title, Status: "open", Ref: g.Domain})
 		dag.Link(factID, g.ID, "scopes")
 	}
+	for _, card := range res.TacticalCards {
+		id := "kb_" + card.ID
+		dag.Add(model.Node{ID: id, Kind: "card", Title: card.Name, Status: "matched", Ref: strings.Join(card.Domains, ",")})
+		for _, g := range goals {
+			for _, d := range card.Domains {
+				if d == g.Domain {
+					dag.Link(id, g.ID, "informs")
+				}
+			}
+		}
+	}
 
 	var seeds []model.Hypothesis
 	for _, hit := range external {
-		goalID := "goal_supply"
+		domain := "supply"
+		if hit.Source == "semgrep" {
+			domain = "semgrep"
+		}
+		goalID := "goal_" + domain
 		for _, g := range goals {
-			if g.Domain == "supply" {
+			if g.Domain == domain {
 				goalID = g.ID
 				break
 			}
@@ -167,7 +245,7 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 	}
 
 	res.Engagement.Stage = "detect"
-	orchestrate(ctx, prog, res, dag, seeds, maxRounds, onUpdate)
+	orchestrate(ctx, prog, res, dag, seeds, maxRounds, req.Reasoner, onUpdate)
 
 	res.Engagement.Stage = "verify"
 	addEvent(res, "arbiter", "verify", "stage.end", fmt.Sprintf("确认 %d，待复核 %d，驳回 %d，未覆盖 %d", countStatus(res.Verdicts, "confirmed"), countStatus(res.Verdicts, "likely"), countStatus(res.Verdicts, "rejected"), uncovered(res.Coverage)))
@@ -182,7 +260,7 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 	}
 
 	res.Engagement.Stage = "campaign"
-	camp, approvals := redteam.Build(res.Findings)
+	camp, approvals := redteam.BuildWithOptions(res.Findings, len(req.MCPServerIDs) > 0)
 	res.Campaign = camp
 	res.Approvals = approvals
 	for _, a := range approvals {
@@ -211,7 +289,81 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 // orchestrate 是多轮编排核心。每一轮只处理仍有缺口的目标，生成新假设、
 // 逐条重放验证、更新覆盖账本和目标状态。某一轮没有任何新假设时提前收口，
 // 对应 ARTEX 的防重复轮询思路。
-func orchestrate(ctx context.Context, prog *facts.Program, res *model.Result, dag *memory.DAG, seeds []model.Hypothesis, maxRounds int, onUpdate UpdateFunc) {
+func runSemgrepOnly(ctx context.Context, req Request, res *model.Result, profile facts.Profile, hits []facts.ExternalHit, note string, maxRounds int, started time.Time, onUpdate UpdateFunc) (*model.Result, error) {
+	total := profile.GoFiles + profile.JavaFiles + profile.PyFiles + profile.PHPFiles + profile.JSFiles
+	res.Summary = model.FactSummary{Files: total, Notes: append([]string(nil), res.Summary.Notes...)}
+	if note != "" {
+		res.Summary.Notes = append(res.Summary.Notes, note)
+	}
+	res.Summary.Notes = append(res.Summary.Notes, "多语言目标仅使用 Semgrep 外部假设，未经 Go 污点验证。")
+	goal := model.Goal{ID: "goal_semgrep", Domain: "semgrep", Title: "多语言外部假设", Brief: "Semgrep 规则命中，只作为待复核假设", Status: "open"}
+	res.Goals = []model.Goal{goal}
+	addEvent(res, "extractor", "extract", "stage.end", fmt.Sprintf("多语言源码 %d 个，Semgrep 命中 %d", total, len(hits)))
+	publish(res, onUpdate)
+
+	dag := memory.New()
+	factID := "fact_program"
+	dag.Add(model.Node{ID: factID, Kind: "fact", Title: fmt.Sprintf("多语言源码 %d 个，Semgrep 命中 %d", total, len(hits)), Status: "confirmed"})
+	dag.Add(model.Node{ID: goal.ID, Kind: "goal", GoalID: goal.ID, Title: goal.Title, Status: "open", Ref: goal.Domain})
+	dag.Link(factID, goal.ID, "scopes")
+	for _, card := range res.TacticalCards {
+		id := "kb_" + card.ID
+		dag.Add(model.Node{ID: id, Kind: "card", Title: card.Name, Status: "matched", Ref: strings.Join(card.Domains, ",")})
+		for _, d := range card.Domains {
+			if d == goal.Domain {
+				dag.Link(id, goal.ID, "informs")
+			}
+		}
+	}
+
+	seeds := make([]model.Hypothesis, 0, len(hits))
+	for _, hit := range hits {
+		seeds = append(seeds, model.Hypothesis{
+			GoalID: goal.ID, RuleID: "SEMGREP-" + hit.ID, Domain: "semgrep", Kind: "external",
+			Source: "semgrep", Status: "open", Category: "external",
+			Title: hit.Title, Severity: hit.Severity, CWE: hit.CWE,
+			File: hit.File, Line: hit.Line, Sink: hit.ID, Evidence: hit.Detail, Detail: hit.Detail,
+		})
+	}
+	addEvent(res, "planner", "plan", "stage.end", "下发 1 个多语言目标")
+	res.Engagement.Stage = "detect"
+	orchestrate(ctx, &facts.Program{}, res, dag, seeds, maxRounds, req.Reasoner, onUpdate)
+	res.Engagement.Stage = "verify"
+	addEvent(res, "arbiter", "verify", "stage.end", fmt.Sprintf("多语言待复核 %d", countStatus(res.Verdicts, "likely")))
+	for _, c := range res.Coverage {
+		title := "覆盖完整"
+		if !c.Complete {
+			title = "仍有缺口"
+		}
+		dag.Add(model.Node{ID: "cov_" + c.GoalID, Kind: "coverage", GoalID: c.GoalID, Title: fmt.Sprintf("%s · 假设 %d · %s", c.Domain, c.Hypotheses, title), Status: title, Ref: strings.Join(c.Gaps, "；")})
+		dag.Link(c.GoalID, "cov_"+c.GoalID, "covered_by")
+	}
+	res.Engagement.Stage = "campaign"
+	camp, approvals := redteam.BuildWithOptions(res.Findings, len(req.MCPServerIDs) > 0)
+	res.Campaign = camp
+	res.Approvals = approvals
+	for _, a := range approvals {
+		goalID := ""
+		for _, f := range res.Findings {
+			if f.ID == a.FindingID {
+				goalID = f.GoalID
+				break
+			}
+		}
+		dag.Add(model.Node{ID: a.ID, Kind: "approval", GoalID: goalID, Title: a.Title, Status: a.Status, Ref: a.FindingID})
+		dag.Link(a.FindingID, a.ID, "gates")
+	}
+	res.Memory = dag.Graph()
+	if req.EnableTriage && ctx.Err() == nil {
+		reviewFindings(ctx, req.Reasoner, res)
+	}
+	if req.Reasoner != nil && ctx.Err() == nil {
+		annotate(ctx, req.Reasoner, res)
+	}
+	return complete(res, started, onUpdate), nil
+}
+
+func orchestrate(ctx context.Context, prog *facts.Program, res *model.Result, dag *memory.DAG, seeds []model.Hypothesis, maxRounds int, reviewer reason.Reasoner, onUpdate UpdateFunc) {
 	seen := map[string]bool{}
 	res.Coverage = coverage.Build(prog, res.Goals, res.Hypotheses, res.Verdicts)
 	for round := 1; round <= maxRounds; round++ {
@@ -258,6 +410,12 @@ func orchestrate(ctx context.Context, prog *facts.Program, res *model.Result, da
 			dag.Link(h.GoalID, h.ID, "assigns")
 
 			v := verify.Verify(prog, h)
+			if v.Status == "likely" {
+				if refuted, why := refuteLikely(ctx, reviewer, h, v); refuted {
+					v.Status = "refuted"
+					v.Trace = append(v.Trace, "模型反证: "+why)
+				}
+			}
 			v.ID = fmt.Sprintf("v_%03d", len(res.Verdicts)+1)
 			res.Verdicts = append(res.Verdicts, v)
 			res.Hypotheses[len(res.Hypotheses)-1].Status = v.Status
@@ -423,7 +581,7 @@ func compact(in []string, n int) []string {
 	return in[:n]
 }
 
-func plan(p *facts.Program) []model.Goal {
+func plan(p *facts.Program, domains, cwes []string) []model.Goal {
 	specs := []model.Goal{
 		{ID: "goal_injection", Domain: "injection", Title: "注入", Brief: "SQL 与命令执行是否吃进动态数据"},
 		{ID: "goal_path", Domain: "path", Title: "路径", Brief: "文件路径与压缩条目是否越出预期目录"},
@@ -433,14 +591,83 @@ func plan(p *facts.Program) []model.Goal {
 		{ID: "goal_exposure", Domain: "exposure", Title: "暴露面", Brief: "过宽的文件权限"},
 		{ID: "goal_supply", Domain: "supply", Title: "供应链", Brief: "模块清单与已知漏洞声明"},
 	}
-	var out []model.Goal
-	for _, g := range specs {
-		if domainRelevant(p, g.Domain) {
-			g.Status = "open"
-			out = append(out, g)
+	allowed := map[string]bool{}
+	explicit := len(domains) > 0 || len(cwes) > 0
+	all := !explicit
+	for _, raw := range domains {
+		if d := normalizeDomain(raw); d == "all" {
+			all = true
+			continue
+		} else if d != "" {
+			allowed[d] = true
 		}
 	}
+	for _, raw := range cwes {
+		if d := cweDomain(raw); d != "" {
+			allowed[d] = true
+		}
+	}
+	if explicit && !all && len(allowed) == 0 {
+		return nil
+	}
+	var out []model.Goal
+	for _, g := range specs {
+		if !domainRelevant(p, g.Domain) {
+			continue
+		}
+		if !all && len(allowed) > 0 && !allowed[g.Domain] {
+			continue
+		}
+		g.Status = "open"
+		out = append(out, g)
+	}
 	return out
+}
+
+func normalizeDomain(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all", "*":
+		return "all"
+	case "injection", "sqli", "sql", "command", "cmd", "template", "orm", "xss":
+		return "injection"
+	case "path", "file", "archive", "traversal":
+		return "path"
+	case "network", "ssrf", "redirect", "http-client", "server":
+		return "network"
+	case "crypto", "hash", "cipher", "random", "tls":
+		return "crypto"
+	case "secret", "credential", "credentials":
+		return "secret"
+	case "exposure", "perm", "permission":
+		return "exposure"
+	case "supply", "sca", "dependency":
+		return "supply"
+	default:
+		return ""
+	}
+}
+
+func cweDomain(raw string) string {
+	c := strings.ToUpper(strings.TrimSpace(raw))
+	c = strings.TrimPrefix(c, "CWE-")
+	switch c {
+	case "89", "78", "77", "94", "1336", "79", "80", "116", "502":
+		return "injection"
+	case "22", "23", "59", "61", "200":
+		return "path"
+	case "918", "601", "400", "SSRF":
+		return "network"
+	case "327", "328", "295", "338", "326", "330":
+		return "crypto"
+	case "798", "259", "321":
+		return "secret"
+	case "732", "276":
+		return "exposure"
+	case "1395", "1104":
+		return "supply"
+	default:
+		return ""
+	}
 }
 
 func domainRelevant(p *facts.Program, domain string) bool {
@@ -491,21 +718,45 @@ func hasDomain(goals []model.Goal, domain string) bool {
 	return false
 }
 
+func hasNonGo(languages []string) bool {
+	for _, lang := range languages {
+		switch strings.ToLower(strings.TrimSpace(lang)) {
+		case "java", "python", "php", "javascript", "typescript":
+			return true
+		}
+	}
+	return false
+}
+
+func hasExternalSource(hits []facts.ExternalHit, source string) bool {
+	for _, hit := range hits {
+		if hit.Source == source {
+			return true
+		}
+	}
+	return false
+}
+
 func fromExternal(h facts.ExternalHit, goalID string) model.Hypothesis {
 	kind := "external"
 	rule := "EXT"
 	category := "external"
-	if h.ID != "" {
-		rule = "EXT-" + h.ID
-	}
+	source := "external"
 	domain := "supply"
 	if h.Source == "govulncheck" {
 		kind = "supply"
 		rule = "CL020"
 		category = "module"
 	}
+	if h.Source == "semgrep" {
+		rule = "SEMGREP-" + h.ID
+		domain = "semgrep"
+		source = "semgrep"
+	} else if h.ID != "" {
+		rule = "EXT-" + h.ID
+	}
 	return model.Hypothesis{
-		GoalID: goalID, RuleID: rule, Domain: domain, Kind: kind, Source: "external", Status: "open",
+		GoalID: goalID, RuleID: rule, Domain: domain, Kind: kind, Source: source, Status: "open",
 		Category: category,
 		Title:    h.Title, Severity: h.Severity, CWE: h.CWE,
 		File: h.File, Line: h.Line, Sink: h.ID, Evidence: h.Detail, Detail: h.Detail,
@@ -535,12 +786,51 @@ func toFinding(h model.Hypothesis, v model.Verdict) model.Finding {
 	if v.Status == "confirmed" {
 		status = "confirmed"
 	}
-	return model.Finding{
+	finding := model.Finding{
 		ID: fmt.Sprintf("f_%s", h.ID), RuleID: h.RuleID, Domain: h.Domain, Title: h.Title,
 		Severity: h.Severity, Status: status, CWE: h.CWE, File: h.File, Line: h.Line,
 		Function: h.FuncName, Evidence: h.Evidence, Remediation: rules.Remediation(h.RuleID),
-		Source: h.Source, Reachable: v.Reachable, Trace: append([]string{}, v.Trace...), GoalID: h.GoalID,
+		Source: h.Source, Reachable: v.Reachable, ExternalEntry: v.ExternalEntry, SourceKind: v.SourceKind,
+		Trace: append([]string{}, v.Trace...), GoalID: h.GoalID,
 	}
+	if h.Source == "semgrep" {
+		finding.Severity = capSeverity(finding.Severity, "medium")
+	} else if status != "confirmed" {
+		if v.Reachable {
+			finding.Severity = capSeverity(finding.Severity, "medium")
+		} else {
+			finding.Severity = capSeverity(finding.Severity, "low")
+		}
+	} else if h.Kind == "taint" && !v.ExternalEntry {
+		// A confirmed sink without an HTTP/RPC/CLI/env entry is not a
+		// remotely exploitable critical finding; keep it at medium.
+		finding.Severity = capSeverity(finding.Severity, "medium")
+	}
+	return finding
+}
+
+func capSeverity(have, max string) string {
+	rank := map[string]int{"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+	if rank[have] > rank[max] {
+		return max
+	}
+	return have
+}
+
+func refuteLikely(ctx context.Context, reviewer reason.Reasoner, h model.Hypothesis, v model.Verdict) (bool, string) {
+	refuter, ok := reviewer.(reason.Refuter)
+	if !ok || refuter == nil {
+		return false, ""
+	}
+	refuted, why, err := refuter.Refute(ctx, h, v.Trace)
+	if err != nil || !refuted {
+		return false, ""
+	}
+	why = strings.TrimSpace(why)
+	if why == "" || reason.UnsafeText(why) {
+		return false, ""
+	}
+	return true, why
 }
 
 func hypothesisFingerprint(h model.Hypothesis) string {
@@ -766,6 +1056,16 @@ func checkpoint(res *model.Result, started time.Time, onUpdate UpdateFunc) *mode
 	stamp(res, started)
 	publish(res, onUpdate)
 	return res
+}
+
+func unsupported(res *model.Result, msg string, onUpdate UpdateFunc) (*model.Result, error) {
+	res.Engagement.Status = "unsupported"
+	res.Engagement.Stage = "extract"
+	res.Engagement.Error = msg
+	res.Engagement.UpdatedAt = model.Now()
+	addEvent(res, "extractor", "extract", "unsupported", msg)
+	publish(res, onUpdate)
+	return res, fmt.Errorf("%s", msg)
 }
 
 func fail(res *model.Result, err error, onUpdate UpdateFunc) *model.Result {

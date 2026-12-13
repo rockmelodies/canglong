@@ -33,6 +33,11 @@ func TestUncoveredTaintIsConfirmed(t *testing.T) {
 	if v.Status != "confirmed" || v.Confidence != "high" {
 		t.Fatalf("可达的污点参数应确认: %+v", v)
 	}
+	p = testProgram(facts.Arg{Index: 0, Kind: "ident", Tainted: true, Idents: []string{"id"}, SourceKind: "http"})
+	v = Verify(p, h)
+	if !v.ExternalEntry || v.SourceKind != "http" {
+		t.Fatalf("HTTP 来源应标记为外部入口: %+v", v)
+	}
 }
 
 func TestHeuristicNeverConfirmed(t *testing.T) {

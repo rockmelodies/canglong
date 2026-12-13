@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -26,6 +27,11 @@ func sanitizerOf(text string) string {
 	t := strings.TrimSpace(text)
 	switch {
 	case strings.HasPrefix(t, "strconv.Atoi(") ||
+		strings.HasPrefix(t, "strconv.Itoa(") ||
+		strings.HasPrefix(t, "strconv.FormatInt(") ||
+		strings.HasPrefix(t, "strconv.FormatUint(") ||
+		strings.HasPrefix(t, "strconv.FormatFloat(") ||
+		strings.HasPrefix(t, "strconv.FormatBool(") ||
 		strings.HasPrefix(t, "strconv.ParseInt(") ||
 		strings.HasPrefix(t, "strconv.ParseUint(") ||
 		strings.HasPrefix(t, "strconv.ParseFloat(") ||
@@ -47,6 +53,11 @@ func sanitizerOf(text string) string {
 // Options 控制事实提取的范围。
 type Options struct {
 	IncludeTests bool
+	// Paths limits parsing to workspace-relative files or directory prefixes.
+	// Empty means the whole target.
+	Paths []string
+	// Ignore excludes workspace-relative paths using path.Match patterns.
+	Ignore []string
 }
 
 // Extract 用标准库解析器建立程序事实。解析失败的单文件会被跳过并记入 Notes。
@@ -69,10 +80,20 @@ func Extract(ctx context.Context, root string, opt Options) (*Program, error) {
 				return ctx.Err()
 			}
 			name := d.Name()
+			relPath := rel(root, path)
 			if d.IsDir() {
 				if path != root && (strings.HasPrefix(name, ".") || skipDir(name)) {
 					return filepath.SkipDir
 				}
+				if ignoredPath(relPath, opt.Ignore) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !pathSelected(relPath, opt.Paths) || ignoredPath(relPath, opt.Ignore) {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
 			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".pb.go") {
@@ -112,6 +133,51 @@ func skipDir(name string) bool {
 	default:
 		return false
 	}
+}
+
+func pathSelected(relPath string, paths []string) bool {
+	if len(paths) == 0 {
+		return true
+	}
+	relPath = strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	for _, raw := range paths {
+		p := strings.Trim(strings.TrimSpace(filepath.ToSlash(raw)), "/")
+		if p == "" || p == "." {
+			return true
+		}
+		if relPath == p || strings.HasPrefix(relPath, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func ignoredPath(relPath string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	relPath = strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	for _, raw := range patterns {
+		p := strings.Trim(strings.TrimSpace(filepath.ToSlash(raw)), "/")
+		if p == "" {
+			continue
+		}
+		if ok, _ := pathpkg.Match(p, relPath); ok {
+			return true
+		}
+		if strings.HasSuffix(p, "/**") {
+			prefix := strings.TrimSuffix(p, "/**")
+			if relPath == prefix || strings.HasPrefix(relPath, prefix+"/") {
+				return true
+			}
+		}
+		if strings.HasPrefix(p, "**/") {
+			if ok, _ := pathpkg.Match(strings.TrimPrefix(p, "**/"), filepath.Base(relPath)); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func parsePath(ctx context.Context, prog *Program, fset *token.FileSet, root, path string) error {
@@ -177,7 +243,7 @@ func parsePath(ctx context.Context, prog *Program, fset *token.FileSet, root, pa
 					continue
 				}
 				if gd.Tok == token.CONST {
-					if _, ok := vs.Values[i].(*ast.BasicLit); ok {
+					if b.constExpr(vs.Values[i]) {
 						b.consts[name.Name] = true
 					}
 				}
@@ -259,7 +325,7 @@ func (b *builder) consumeFunc(fn *ast.FuncDecl) {
 			}
 			for i, name := range vs.Names {
 				if i < len(vs.Values) {
-					if _, ok := vs.Values[i].(*ast.BasicLit); ok {
+					if b.constExpr(vs.Values[i]) {
 						b.fnConsts[name.Name] = true
 					}
 				}
@@ -308,6 +374,11 @@ func (b *builder) addAssign(st *ast.AssignStmt) {
 		if i < len(st.Rhs) {
 			rhs = st.Rhs[i]
 		}
+		if b.classify(rhs).Const {
+			b.fnConsts[name] = true
+		} else if st.Tok == token.ASSIGN || st.Tok == token.DEFINE {
+			delete(b.fnConsts, name)
+		}
 		text := b.expr(rhs)
 		local, recv, sel := callTarget(rhs, b.imports)
 		san := sanitizerOf(text)
@@ -315,7 +386,7 @@ func (b *builder) addAssign(st *ast.AssignStmt) {
 			FuncID:    b.fn.ID,
 			Lhs:       []string{name},
 			RhsIdents: identsOf(rhs),
-			Source:    isSourceExpr(text),
+			Source: isSourceExpr(text), SourceKind: sourceKind(text),
 			Sanitized: san != "",
 			Sanitizer: san,
 			CallLocal: local,
@@ -337,7 +408,7 @@ func (b *builder) addRange(st *ast.RangeStmt) {
 		FuncID:    b.fn.ID,
 		Lhs:       []string{id.Name},
 		RhsIdents: identsOf(st.X),
-		Source:    isSourceExpr(text),
+		Source: isSourceExpr(text), SourceKind: sourceKind(text),
 		Sanitized: san != "",
 		Sanitizer: san,
 	})
@@ -351,7 +422,7 @@ func (b *builder) addReturn(st *ast.ReturnStmt) {
 		b.prog.Returns = append(b.prog.Returns, Return{
 			FuncID:    b.fn.ID,
 			Idents:    identsOf(r),
-			Source:    isSourceExpr(text),
+			Source: isSourceExpr(text), SourceKind: sourceKind(text),
 			Sanitized: san != "",
 			Sanitizer: san,
 			CallLocal: local,
@@ -380,7 +451,7 @@ func (b *builder) addLocalVar(st *ast.GenDecl) {
 				FuncID:    b.fn.ID,
 				Lhs:       []string{name.Name},
 				RhsIdents: identsOf(val),
-				Source:    isSourceExpr(text),
+				Source: isSourceExpr(text), SourceKind: sourceKind(text),
 				Sanitized: san != "",
 				Sanitizer: san,
 				CallLocal: local,
@@ -809,13 +880,18 @@ func (b *builder) classify(e ast.Expr) Arg {
 			if l.Sanitized && r.Sanitized {
 				san = l.Sanitizer
 			}
+			kind := l.SourceKind
+			if kind == "" {
+				kind = r.SourceKind
+			}
 			return Arg{
-				Kind:      "concat",
-				Const:     l.Const && r.Const,
-				Text:      trim(b.expr(e), 120),
-				Idents:    unique(append(append([]string{}, l.Idents...), r.Idents...)),
-				Sanitized: san != "",
-				Sanitizer: san,
+				Kind:       "concat",
+				Const:      l.Const && r.Const,
+				Text:       trim(b.expr(e), 120),
+				Idents:     unique(append(append([]string{}, l.Idents...), r.Idents...)),
+				Sanitized:  san != "",
+				Sanitizer:  san,
+				SourceKind: kind,
 			}
 		}
 	case *ast.CallExpr:
@@ -829,7 +905,11 @@ func (b *builder) classify(e ast.Expr) Arg {
 			kind = "source"
 		}
 		san := sanitizerOf(text)
-		return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san}
+		arg := Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san, SourceKind: sourceKind(text)}
+		if sel == "Sprintf" && sprintfConst(b, n) {
+			arg.Const = true
+		}
+		return arg
 	default:
 		text := trim(b.expr(e), 160)
 		kind := "expr"
@@ -837,7 +917,7 @@ func (b *builder) classify(e ast.Expr) Arg {
 			kind = "source"
 		}
 		san := sanitizerOf(text)
-		return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san}
+		return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san, SourceKind: sourceKind(text)}
 	}
 	text := trim(b.expr(e), 160)
 	kind := "expr"
@@ -845,7 +925,45 @@ func (b *builder) classify(e ast.Expr) Arg {
 		kind = "source"
 	}
 	san := sanitizerOf(text)
-	return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san}
+	return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san, SourceKind: sourceKind(text)}
+}
+
+func sprintfConst(b *builder, call *ast.CallExpr) bool {
+	if len(call.Args) == 0 {
+		return false
+	}
+	for _, arg := range call.Args {
+		if !b.classify(arg).Const {
+			return false
+		}
+	}
+	return true
+}
+
+// constExpr folds package/local constant expressions so a concatenation of
+// known constants is treated as a literal, not as dynamic input.
+func (b *builder) constExpr(e ast.Expr) bool {
+	switch n := e.(type) {
+	case *ast.BasicLit:
+		return true
+	case *ast.Ident:
+		switch n.Name {
+		case "nil", "true", "false", "iota":
+			return true
+		}
+		return b.consts[n.Name] || b.fnConsts[n.Name]
+	case *ast.ParenExpr:
+		return b.constExpr(n.X)
+	case *ast.UnaryExpr:
+		return b.constExpr(n.X)
+	case *ast.BinaryExpr:
+		return b.constExpr(n.X) && b.constExpr(n.Y)
+	case *ast.CallExpr:
+		sel, _, _, _ := resolveFun(n.Fun, b.imports)
+		return sel == "Sprintf" && sprintfConst(b, n)
+	default:
+		return false
+	}
 }
 
 func (b *builder) fileHasImport(path string) bool {
@@ -997,20 +1115,34 @@ func intLit(e ast.Expr) (int64, bool) {
 }
 
 func isSourceExpr(s string) bool {
-	keys := []string{
-		"FormValue(", "PostFormValue(", "os.Getenv(", "os.Args",
-		"URL.Query(", "Header.Get(", "flag.Arg(", "Cookie(", "RequestURI",
-		"PathValue(", ".URL.Path", ".URL.RawQuery", "RawQuery",
+	return sourceKind(s) != ""
+}
+
+// sourceKind classifies where a tainted value enters the program. Only
+// http/cli/env are external controllable entries for severity purposes.
+func sourceKind(s string) string {
+	httpKeys := []string{
+		"FormValue(", "PostFormValue(", "URL.Query(", "Header.Get(", "Cookie(",
+		"RequestURI", "PathValue(", ".URL.Path", ".URL.RawQuery", "RawQuery",
 		"mux.Vars(", "chi.URLParam(", "c.Param(", "c.Query(", "c.PostForm(", "c.Form(",
 		"r.Form", "r.PostForm", "r.MultipartForm", "r.Header[", "r.Body", "c.Request.Body",
-		"ParseMultipartForm(", "FormFile(", "io.ReadAll(", "json.NewDecoder(",
+		"ParseMultipartForm(", "FormFile(",
 	}
-	for _, k := range keys {
+	for _, k := range httpKeys {
 		if strings.Contains(s, k) {
-			return true
+			return "http"
 		}
 	}
-	return false
+	switch {
+	case strings.Contains(s, "os.Args"), strings.Contains(s, "flag.Arg("):
+		return "cli"
+	case strings.Contains(s, "os.Getenv("):
+		return "env"
+	case strings.Contains(s, "io.ReadAll("), strings.Contains(s, "json.NewDecoder("):
+		return "file"
+	default:
+		return ""
+	}
 }
 
 func identsOf(e ast.Expr) []string {

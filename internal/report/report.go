@@ -11,8 +11,9 @@ import (
 func Markdown(res *model.Result) string {
 	var b strings.Builder
 	e := res.Engagement
+	score := Score(res)
 	fmt.Fprintf(&b, "# %s 审计报告\n\n", version.Product)
-	fmt.Fprintf(&b, "- 任务：%s\n- 目标：`%s`\n- 状态：%s\n- 阶段：%s\n\n", e.Name, e.Target, e.Status, e.Stage)
+	fmt.Fprintf(&b, "- 任务：%s\n- 目标：`%s`\n- 状态：%s\n- 阶段：%s\n- 安全评分：%d / 100（等级 %s）\n\n", e.Name, e.Target, e.Status, e.Stage, score, Grade(score))
 	fmt.Fprintf(&b, "## 方法\n\n")
 	b.WriteString("事实来自 Go 语法树、包内与跨函数污点传播、清理函数识别和入口可达性，不依赖模型自由发挥。规则只产生假设。编排按轮次推进，覆盖账本把汇点面和假设对账，没有检查过的类别不会被写成干净。验证器重新检查常量参数、清理函数、污点和可达性之后，假设才可能成为发现。高影响发现在签收前不会进入下一步。模型复核只补充意见，不改变裁决。本报告不包含利用步骤。\n\n")
 	s := res.Stats
@@ -59,6 +60,33 @@ func Markdown(res *model.Result) string {
 		}
 		b.WriteString("\n")
 	}
+	if len(res.TacticalCards) > 0 {
+		b.WriteString("## 战术卡\n\n")
+		for _, card := range res.TacticalCards {
+			fmt.Fprintf(&b, "### %s\n\n", card.Name)
+			if card.Description != "" {
+				fmt.Fprintf(&b, "%s\n\n", card.Description)
+			}
+			if len(card.FalsifyChecks) > 0 {
+				b.WriteString("证伪检查：\n\n")
+				for _, item := range card.FalsifyChecks {
+					fmt.Fprintf(&b, "- %s\n", item)
+				}
+				b.WriteString("\n")
+			}
+			if len(card.OracleCriteria) > 0 {
+				b.WriteString("验证标准：\n\n")
+				for _, item := range card.OracleCriteria {
+					fmt.Fprintf(&b, "- %s\n", item)
+				}
+				b.WriteString("\n")
+			}
+			if card.Remediation != "" {
+				fmt.Fprintf(&b, "修复方向：%s\n\n", card.Remediation)
+			}
+		}
+	}
+
 	b.WriteString("## 已确认与待复核\n\n")
 	if len(res.Findings) == 0 {
 		b.WriteString("没有升级为发现的假设。\n\n")
