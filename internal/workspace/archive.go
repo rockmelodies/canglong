@@ -91,7 +91,7 @@ func extractZip(src, dest string) error {
 		return errors.New("压缩包无法读取")
 	}
 	defer r.Close()
-	return extractEntries(dest, len(r.File), func(yield func(name string, mode os.FileMode, size int64, open func() (io.ReadCloser, error)) error) error {
+	return extractEntries(dest, len(r.File), func(yield archiveEntryFunc) error {
 		for _, f := range r.File {
 			file := f
 			if err := yield(file.Name, file.Mode(), int64(file.UncompressedSize64), file.Open); err != nil {
@@ -119,7 +119,7 @@ func extractTarGz(src, dest string, gz bool) error {
 	}
 	tr := tar.NewReader(reader)
 	var entries int
-	return extractEntries(dest, maxArchiveFiles, func(yield func(name string, mode os.FileMode, size int64, open func() (io.ReadCloser, error)) error) error {
+	return extractEntries(dest, maxArchiveFiles, func(yield archiveEntryFunc) error {
 		for {
 			hdr, err := tr.Next()
 			if err == io.EOF {
