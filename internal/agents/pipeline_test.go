@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -162,21 +161,92 @@ func TestConfirmedTaintWithoutExternalEntryIsCapped(t *testing.T) {
 
 func TestUnsupportedLanguageIsNotCompleted(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pom.xml"), []byte("<project/>"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "App.java"), []byte("class App {}"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "app.rb"), []byte("puts 1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res, err := Run(context.Background(), Request{Target: dir, Budget: 10 * time.Second, DisableExternal: true}, nil)
 	if err == nil {
-		t.Fatal("非 Go 项目不应静默成功")
+		t.Fatal("尚未支持的语言不应静默成功")
 	}
 	if res == nil || res.Engagement.Status != "unsupported" {
 		t.Fatalf("status=%s err=%v", statusOf(res), err)
 	}
-	if !strings.Contains(res.Engagement.Error, "java") {
-		t.Fatal(res.Engagement.Error)
+}
+
+func TestJavaPythonPHPNativeScanCompletes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "App.java"), []byte("class App { void run(String c) throws Exception { Runtime.getRuntime().exec(c); new java.io.ObjectInputStream(null); } }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte("import pickle, os\nos.system(cmd)\npickle.loads(data)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.php"), []byte("<?php unserialize($x); eval($y);"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 15 * time.Second, DisableExternal: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Engagement.Status != "completed" {
+		t.Fatalf("多语言目标应能完成审计, status=%s err=%s", res.Engagement.Status, res.Engagement.Error)
+	}
+	if status(res, "CL092", "") != "confirmed" {
+		t.Fatalf("ObjectInputStream 应确认, got %s", status(res, "CL092", ""))
+	}
+	if status(res, "CL100", "") != "confirmed" {
+		t.Fatalf("os.system 应确认, got %s", status(res, "CL100", ""))
+	}
+	if status(res, "CL101", "") != "confirmed" {
+		t.Fatalf("pickle 应确认, got %s", status(res, "CL101", ""))
+	}
+	if status(res, "CL112", "") != "confirmed" {
+		t.Fatalf("unserialize 应确认, got %s", status(res, "CL112", ""))
+	}
+}
+
+func TestXSSAndMissingAuthStayWithinVerifier(t *testing.T) {
+	dir := t.TempDir()
+	src := `package main
+import ("database/sql"; "html"; "net/http")
+func leak(w http.ResponseWriter, r *http.Request) {
+	db, _ := sql.Open("mysql", "local")
+	q := r.URL.Query().Get("q")
+	db.Query("SELECT * FROM t WHERE q = '" + q + "'")
+	_, _ = w.Write([]byte(q))
+}
+func safe(w http.ResponseWriter, r *http.Request) {
+	_, _ = w.Write([]byte(html.EscapeString(r.URL.Query().Get("q"))))
+}
+func guarded(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" { return }
+	db, _ := sql.Open("mysql", "local")
+	db.Query("SELECT 1")
+}
+func main() {
+	http.HandleFunc("/leak", leak)
+	http.HandleFunc("/safe", safe)
+	http.HandleFunc("/guarded", guarded)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 20 * time.Second, DisableExternal: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status(res, "CL015", "leak") != "confirmed" {
+		t.Fatalf("未转义响应输出应确认, got %s", status(res, "CL015", "leak"))
+	}
+	if status(res, "CL015", "safe") != "rejected" {
+		t.Fatalf("EscapeString 后的输出应驳回, got %s", status(res, "CL015", "safe"))
+	}
+	if status(res, "CL016", "leak") != "likely" {
+		t.Fatalf("缺少鉴权的敏感处理函数应为待复核, got %s", status(res, "CL016", "leak"))
+	}
+	if status(res, "CL016", "guarded") != "rejected" && status(res, "CL016", "guarded") != "" {
+		t.Fatalf("看到 Authorization 检查后不应保留鉴权缺口, got %s", status(res, "CL016", "guarded"))
 	}
 }
 
@@ -210,6 +280,115 @@ func main() {
 		if (v.RuleID == "CL005" || v.RuleID == "CL006") && v.Status == "confirmed" {
 			t.Fatalf("噪声样本被确认: %+v", v)
 		}
+	}
+}
+
+func TestAndroidAndIOSNativeScanCompletes(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `<manifest>
+  <application android:allowBackup="true">
+    <activity android:name=".ExportActivity" android:exported="true" />
+  </application>
+</manifest>`
+	if err := os.WriteFile(filepath.Join(dir, "AndroidManifest.xml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plist := `<plist><dict>
+  <key>NSAllowsArbitraryLoads</key>
+  <true/>
+</dict></plist>`
+	if err := os.WriteFile(filepath.Join(dir, "Info.plist"), []byte(plist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 15 * time.Second, DisableExternal: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Engagement.Status != "completed" {
+		t.Fatalf("移动端目标应能完成审计, status=%s err=%s", res.Engagement.Status, res.Engagement.Error)
+	}
+	if status(res, "CL070", "") != "confirmed" {
+		t.Fatalf("导出组件应确认, got %s", status(res, "CL070", ""))
+	}
+	if status(res, "CL080", "") != "confirmed" {
+		t.Fatalf("ATS 任意加载应确认, got %s", status(res, "CL080", ""))
+	}
+}
+
+func TestLinuxKernelNativeScanCompletes(t *testing.T) {
+	dir := t.TempDir()
+	src := `#include <linux/uaccess.h>
+static long demo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	char buf[16];
+	unsigned long len = arg;
+	if (copy_from_user(buf, (void __user *)arg, len))
+		return -EFAULT;
+	return 0;
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "demo.c"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 15 * time.Second, DisableExternal: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Engagement.Status != "completed" {
+		t.Fatalf("内核 C 目标应能完成审计, status=%s err=%s", res.Engagement.Status, res.Engagement.Error)
+	}
+	if status(res, "CL040", "demo_ioctl") != "confirmed" {
+		t.Fatalf("未检查长度的 copy_from_user 应确认, got %s", status(res, "CL040", "demo_ioctl"))
+	}
+}
+
+func TestCrossPackageSQLAndCookieCORS(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/app\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "store"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+import ("encoding/gob"; "net/http"; "example.com/app/store")
+func find(w http.ResponseWriter, r *http.Request) {
+	store.Find(r.URL.Query().Get("name"))
+	var v map[string]string
+	_ = gob.NewDecoder(r.Body).Decode(&v)
+	http.SetCookie(w, &http.Cookie{Name: "sid", Value: "x"})
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}
+func main() { http.HandleFunc("/find", find) }
+`
+	storeSrc := `package store
+import "database/sql"
+func Find(name string) {
+	db, _ := sql.Open("sqlite3", "app.db")
+	db.Query("SELECT * FROM users WHERE name = '" + name + "'")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "store", "store.go"), []byte(storeSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Request{Target: dir, Budget: 20 * time.Second, DisableExternal: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status(res, "CL005", "Find") != "confirmed" {
+		t.Fatalf("跨包动态 SQL 应确认, got %s", status(res, "CL005", "Find"))
+	}
+	if status(res, "CL017", "find") != "confirmed" {
+		t.Fatalf("请求体进入 gob 解码应确认, got %s", status(res, "CL017", "find"))
+	}
+	if status(res, "CL019", "find") != "confirmed" {
+		t.Fatalf("缺少安全属性的 Cookie 应确认, got %s", status(res, "CL019", "find"))
+	}
+	if status(res, "CL021", "find") != "confirmed" {
+		t.Fatalf("CORS * 应确认, got %s", status(res, "CL021", "find"))
 	}
 }
 

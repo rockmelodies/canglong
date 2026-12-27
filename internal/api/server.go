@@ -17,6 +17,7 @@ import (
 	"github.com/canglong/canglong/internal/agents"
 	"github.com/canglong/canglong/internal/auth"
 	"github.com/canglong/canglong/internal/bus"
+	"github.com/canglong/canglong/internal/cap"
 	"github.com/canglong/canglong/internal/evolution"
 	"github.com/canglong/canglong/internal/kb"
 	"github.com/canglong/canglong/internal/llm"
@@ -32,17 +33,17 @@ import (
 )
 
 type Server struct {
-	Store    *store.Store
-	Auth     *auth.Directory
-	Reasoner reason.Reasoner
-	Model    string
-	Sample   string
-	Triage   bool
-	Evo      *evolution.Library
-	LLM      *llm.Registry
-	Meter    *llm.Meter
-	MCP      *mcp.Manager
-	Bus      *bus.Registry
+	Store     *store.Store
+	Auth      *auth.Directory
+	Reasoner  reason.Reasoner
+	Model     string
+	Sample    string
+	Triage    bool
+	Evo       *evolution.Library
+	LLM       *llm.Registry
+	Meter     *llm.Meter
+	MCP       *mcp.Manager
+	Bus       *bus.Registry
 	Workspace *workspace.Manager
 	KB        *kb.Library
 	mux       *http.ServeMux
@@ -103,6 +104,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/mcp/servers/{id}/tools", s.setMCPTools)
 	s.mux.HandleFunc("GET /api/mcp/servers/{id}/health", s.mcpHealth)
 	s.mux.HandleFunc("GET /api/bus/workers", s.busWorkers)
+	s.mux.HandleFunc("GET /api/capabilities", s.capabilities)
+	s.mux.HandleFunc("POST /api/capabilities/{id}/probe", s.probeCapability)
 
 	s.mux.HandleFunc("GET /api/workspaces", s.workspaces)
 	s.mux.HandleFunc("POST /api/workspaces/local", s.createLocalWorkspace)
@@ -119,13 +122,35 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/kb/match", s.kbMatch)
 }
 
-func (s *Server) Listen(addr string) error {
+func (s *Server) Listen(ctx context.Context, addr string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
-	return srv.ListenAndServe()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		err := <-errCh
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -150,14 +175,14 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"name":    version.Name,
-		"product": version.Product,
-		"version": version.Version,
-		"tagline": version.Tagline,
-		"llm":     s.hasLLM(r),
-		"model":   s.Model,
-		"triage":  s.Triage,
-		"sample":  s.Sample,
+		"name":          version.Name,
+		"product":       version.Product,
+		"version":       version.Version,
+		"tagline":       version.Tagline,
+		"llm":           s.hasLLM(r),
+		"model":         s.Model,
+		"triage":        s.Triage,
+		"sample":        s.Sample,
 		"llm_providers": s.llmProviderCount(r),
 		"mcp_servers":   s.mcpServerCount(r),
 		"workspaces":    s.workspaceCount(),
@@ -181,24 +206,27 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name            string   `json:"name"`
-		Target          string   `json:"target"`
-		WorkspaceID     string   `json:"workspace_id"`
-		Paths           []string `json:"paths"`
-		Ignore          []string `json:"ignore"`
-		Domains         []string `json:"domains"`
-		CWEs            []string `json:"cwes"`
-		TacticalPacks   []string `json:"tactical_packs"`
-		Mode            string   `json:"mode"`
-		MCPServerIDs    []string `json:"mcp_server_ids"`
-		LLMProviderID   string   `json:"llm_provider_id"`
-		ChangedOnly     bool     `json:"changed_only"`
-		BudgetSeconds   int      `json:"budget_seconds"`
-		MaxRounds       int      `json:"max_rounds"`
-		IncludeTests    bool     `json:"include_tests"`
-		EnableGosec     bool     `json:"enable_gosec"`
-		EnableVulncheck *bool    `json:"enable_vulncheck"`
-		EnableTriage    *bool    `json:"enable_triage"`
+		Name               string   `json:"name"`
+		Target             string   `json:"target"`
+		WorkspaceID        string   `json:"workspace_id"`
+		Paths              []string `json:"paths"`
+		Ignore             []string `json:"ignore"`
+		Domains            []string `json:"domains"`
+		CWEs               []string `json:"cwes"`
+		TacticalPacks      []string `json:"tactical_packs"`
+		Mode               string   `json:"mode"`
+		MCPServerIDs       []string `json:"mcp_server_ids"`
+		LLMProviderID      string   `json:"llm_provider_id"`
+		ChangedOnly        bool     `json:"changed_only"`
+		BudgetSeconds      int      `json:"budget_seconds"`
+		MaxRounds          int      `json:"max_rounds"`
+		IncludeTests       bool     `json:"include_tests"`
+		EnableGosec        bool     `json:"enable_gosec"`
+		EnableVulncheck    *bool    `json:"enable_vulncheck"`
+		EnableTriage       *bool    `json:"enable_triage"`
+		VerificationEngine string   `json:"verification_engine"`
+		VerifyTarget       string   `json:"verify_target"`
+		Capabilities       []string `json:"capabilities"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -316,6 +344,12 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = defaultName
 	}
+	for _, c := range body.Capabilities {
+		if !cap.Valid(c) {
+			writeErr(w, http.StatusBadRequest, "未知能力方向："+c)
+			return
+		}
+	}
 	id := model.NewID("eng_")
 	now := model.Now()
 	s.Store.Save(&model.Result{Engagement: model.Engagement{
@@ -328,30 +362,35 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 			Domains: body.Domains, CWEs: body.CWEs, TacticalPacks: body.TacticalPacks,
 			MCPServerIDs: body.MCPServerIDs, LLMProviderID: body.LLMProviderID, ChangedOnly: body.ChangedOnly,
 			Languages: profileLanguages, TacticalCards: cards,
+			VerificationEngine: body.VerificationEngine, VerifyTarget: body.VerifyTarget,
+			Capabilities: body.Capabilities,
 		},
 	}})
 	go func() {
 		res, err := agents.Run(context.Background(), agents.Request{
 			ID: id, Name: name, Target: target,
-			Budget:          time.Duration(budget) * time.Second,
-			MaxRounds:       rounds,
-			IncludeTests:    body.IncludeTests,
-			EnableGosec:     body.EnableGosec,
-			EnableVulncheck: vuln,
-			EnableTriage:    triage,
-			Mode:            mode,
-			WorkspaceID:     workspaceID,
-			Paths:           selectedPaths,
-			Ignore:          body.Ignore,
-			Domains:         body.Domains,
-			CWEs:            body.CWEs,
-			TacticalPacks:   body.TacticalPacks,
-			MCPServerIDs:    body.MCPServerIDs,
-			LLMProviderID:   body.LLMProviderID,
-			ChangedOnly:     body.ChangedOnly,
-			Languages:       profileLanguages,
-			Cards:           cards,
-			Reasoner:        modelReasoner,
+			Budget:             time.Duration(budget) * time.Second,
+			MaxRounds:          rounds,
+			IncludeTests:       body.IncludeTests,
+			EnableGosec:        body.EnableGosec,
+			EnableVulncheck:    vuln,
+			EnableTriage:       triage,
+			Mode:               mode,
+			WorkspaceID:        workspaceID,
+			Paths:              selectedPaths,
+			Ignore:             body.Ignore,
+			Domains:            body.Domains,
+			CWEs:               body.CWEs,
+			TacticalPacks:      body.TacticalPacks,
+			MCPServerIDs:       body.MCPServerIDs,
+			LLMProviderID:      body.LLMProviderID,
+			ChangedOnly:        body.ChangedOnly,
+			Languages:          profileLanguages,
+			Cards:              cards,
+			Reasoner:           modelReasoner,
+			VerificationEngine: body.VerificationEngine,
+			VerifyTarget:       body.VerifyTarget,
+			Capabilities:       body.Capabilities,
 		}, s.Store.Save)
 		if err != nil {
 			slog.Error("审计失败", "id", id, "err", err)

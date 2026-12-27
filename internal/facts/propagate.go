@@ -2,7 +2,7 @@ package facts
 
 import "strings"
 
-// propagate 在函数内做不动点污点传播，并沿同包调用传递参数与返回值污点。
+// propagate 在函数内做不动点污点传播，并沿本包与本模块跨包调用传递参数与返回值污点。
 // 验证器只相信这里写下的 Tainted/Sanitized 标记，不相信规则文本里的“看起来像”。
 func propagate(p *Program) {
 	tainted := map[string]map[string]bool{}
@@ -22,6 +22,9 @@ func propagate(p *Program) {
 		for _, prm := range fn.Params {
 			if prm.Source && prm.Name != "" {
 				tainted[fn.ID][prm.Name] = true
+				if prm.SourceKind != "" {
+					sourceKinds[fn.ID][prm.Name] = prm.SourceKind
+				}
 			}
 		}
 	}
@@ -85,8 +88,8 @@ func propagate(p *Program) {
 				if kind == "" {
 					kind = firstKind(fl.RhsIdents, sourceKinds[fn.ID])
 				}
-				if fl.CallLocal != "" || (fl.CallRecv != "" && fl.CallSel != "") {
-					if callee := p.Callee(fn.Pkg, fl.CallLocal, fl.CallRecv, fl.CallSel); callee != nil {
+				if fl.CallLocal != "" || fl.CallPkg != "" || (fl.CallRecv != "" && fl.CallSel != "") {
+					if callee := p.Resolve(fn.Pkg, fl.CallLocal, fl.CallRecv, fl.CallSel, fl.CallPkg); callee != nil {
 						if returnsTainted[callee.ID] {
 							carries = true
 						}
@@ -120,8 +123,8 @@ func propagate(p *Program) {
 				if kind == "" {
 					kind = firstKind(ret.Idents, sourceKinds[fn.ID])
 				}
-				if ret.CallLocal != "" || (ret.CallRecv != "" && ret.CallSel != "") {
-					if callee := p.Callee(fn.Pkg, ret.CallLocal, ret.CallRecv, ret.CallSel); callee != nil {
+				if ret.CallLocal != "" || ret.CallPkg != "" || (ret.CallRecv != "" && ret.CallSel != "") {
+					if callee := p.Resolve(fn.Pkg, ret.CallLocal, ret.CallRecv, ret.CallSel, ret.CallPkg); callee != nil {
 						if returnsTainted[callee.ID] {
 							carries = true
 						}
@@ -156,7 +159,7 @@ func propagate(p *Program) {
 		}
 		for i := range p.Calls {
 			c := &p.Calls[i]
-			callee := p.Callee(c.Pkg, c.LocalCallee, c.Recv, c.Sel)
+			callee := p.Resolve(c.Pkg, c.LocalCallee, c.Recv, c.Sel, c.PkgPath)
 			if callee == nil {
 				continue
 			}
@@ -286,7 +289,7 @@ func markReachable(p *Program) {
 	}
 	for i := range p.Funcs {
 		fn := &p.Funcs[i]
-		if fn.Name == "main" || fn.Name == "init" || fn.Handler {
+		if fn.Name == "main" || fn.Name == "init" || fn.Handler || fn.Entry {
 			add(fn.ID)
 		}
 	}
@@ -306,7 +309,7 @@ func markReachable(p *Program) {
 				if strings.Contains(arg.Text, "func(") || strings.Contains(arg.Text, "{") {
 					continue
 				}
-				// 路由处理器既可能是包级函数，也可能是方法值（h.List）。
+				// 路由处理器既可能是包级函数，也可能是方法值（h.List）或跨包函数（store.Find）。
 				name := arg.Idents[len(arg.Idents)-1]
 				for _, id := range index[caller.Pkg+"\x00"+name] {
 					add(id)
@@ -314,22 +317,23 @@ func markReachable(p *Program) {
 				if callee := p.LookupMethod(caller.Pkg, "", name); callee != nil {
 					add(callee.ID)
 				}
+				if len(arg.Idents) >= 2 {
+					if f := p.FileOf(caller.File); f != nil {
+						if ip := f.Aliases[arg.Idents[0]]; ip != "" {
+							if callee := p.LookupImport(ip, name); callee != nil {
+								add(callee.ID)
+							}
+						}
+					}
+				}
 			}
 		}
 		caller := byID[c.FuncID]
 		if caller == nil {
 			continue
 		}
-		if c.LocalCallee != "" {
-			for _, id := range index[caller.Pkg+"\x00"+c.LocalCallee] {
-				adj[c.FuncID] = append(adj[c.FuncID], id)
-			}
-			continue
-		}
-		if c.PkgPath == "" && c.Recv != "" {
-			if callee := p.LookupMethod(caller.Pkg, c.Recv, c.Sel); callee != nil {
-				adj[c.FuncID] = append(adj[c.FuncID], callee.ID)
-			}
+		if callee := p.Resolve(caller.Pkg, c.LocalCallee, c.Recv, c.Sel, c.PkgPath); callee != nil {
+			adj[c.FuncID] = append(adj[c.FuncID], callee.ID)
 		}
 	}
 	seen := map[string]bool{}

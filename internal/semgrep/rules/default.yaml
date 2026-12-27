@@ -92,6 +92,62 @@ rules:
       - pattern: requests.get(...)
       - pattern: requests.post(...)
 
+  - id: canglong.java.sql-concat
+    languages: [java]
+    message: Java SQL 查询由动态字符串构成
+    severity: ERROR
+    metadata:
+      cwe: "CWE-89"
+    pattern-either:
+      - pattern: $STMT.executeQuery($Q)
+      - pattern: $STMT.executeUpdate($Q)
+      - pattern: $STMT.execute($Q)
+      - pattern: $CONN.prepareStatement($Q)
+    pattern-not-either:
+      - pattern: $STMT.executeQuery("...")
+      - pattern: $STMT.executeUpdate("...")
+      - pattern: $STMT.execute("...")
+      - pattern: $CONN.prepareStatement("...")
+
+  - id: canglong.python.sql-concat
+    languages: [python]
+    message: Python SQL 查询由动态字符串构成
+    severity: ERROR
+    metadata:
+      cwe: "CWE-89"
+    pattern-either:
+      - pattern: $CUR.execute($Q)
+      - pattern: $CUR.executemany($Q)
+    pattern-not-either:
+      - pattern: $CUR.execute("...")
+      - pattern: $CUR.executemany("...")
+
+  - id: canglong.php.sql-concat
+    languages: [php]
+    message: PHP SQL 查询由动态字符串构成
+    severity: ERROR
+    metadata:
+      cwe: "CWE-89"
+    pattern-either:
+      - pattern: mysqli_query(..., $Q)
+      - pattern: $DB->query($Q)
+    pattern-not-either:
+      - pattern: mysqli_query(..., "...")
+      - pattern: $DB->query("...")
+
+  - id: canglong.js.sql-concat
+    languages: [javascript, typescript]
+    message: JavaScript SQL 查询由动态字符串构成
+    severity: ERROR
+    metadata:
+      cwe: "CWE-89"
+    pattern-either:
+      - pattern: $DB.query($Q)
+      - pattern: $DB.execute($Q)
+    pattern-not-either:
+      - pattern: $DB.query("...")
+      - pattern: $DB.execute("...")
+
   - id: canglong.js.fetch
     languages: [javascript, typescript]
     message: JavaScript 出站请求目标可能来自外部输入
@@ -99,3 +155,98 @@ rules:
     metadata:
       cwe: "CWE-918"
     pattern: fetch(...)
+
+  - id: canglong.python.pickle
+    languages: [python]
+    message: Python pickle 反序列化可能处理不可信数据
+    severity: ERROR
+    metadata:
+      cwe: "CWE-502"
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+
+  - id: canglong.python.yaml-load
+    languages: [python]
+    message: Python yaml.load 可能处理不可信数据
+    severity: ERROR
+    metadata:
+      cwe: "CWE-502"
+    pattern: yaml.load(...)
+
+  - id: canglong.java.object-input
+    languages: [java]
+    message: Java ObjectInputStream 读取不可信数据
+    severity: ERROR
+    metadata:
+      cwe: "CWE-502"
+    pattern: new ObjectInputStream(...)
+
+  - id: canglong.php.unserialize
+    languages: [php]
+    message: PHP unserialize 可能处理不可信数据
+    severity: ERROR
+    metadata:
+      cwe: "CWE-502"
+    pattern: unserialize(...)
+
+  - id: canglong.c.gets
+    languages: [c, cpp]
+    message: gets 不检查目标缓冲区长度
+    severity: ERROR
+    metadata:
+      cwe: "CWE-242"
+    pattern: gets(...)
+
+  - id: canglong.c.strcpy
+    languages: [c, cpp]
+    message: 无界字符串拷贝
+    severity: ERROR
+    metadata:
+      cwe: "CWE-120"
+    pattern-either:
+      - pattern: strcpy(...)
+      - pattern: strcat(...)
+      - pattern: sprintf(...)
+
+  - id: canglong.c.copy-from-user
+    languages: [c]
+    message: copy_from_user 需要核对长度与返回值
+    severity: WARNING
+    metadata:
+      cwe: "CWE-120"
+    pattern: copy_from_user(...)
+
+  - id: canglong.c.copyin
+    languages: [c]
+    message: copyin 需要核对长度与返回值
+    severity: WARNING
+    metadata:
+      cwe: "CWE-120"
+    pattern: copyin(...)
+
+  - id: canglong.android.javascript-interface
+    languages: [java, kotlin]
+    message: WebView 向页面暴露了 JavaScript 接口
+    severity: WARNING
+    metadata:
+      cwe: "CWE-749"
+    pattern: $W.addJavascriptInterface(...)
+
+  - id: canglong.android.world-readable
+    languages: [java, kotlin]
+    message: 使用全局可读写的应用存储模式
+    severity: ERROR
+    metadata:
+      cwe: "CWE-276"
+    pattern-either:
+      - pattern: MODE_WORLD_READABLE
+      - pattern: MODE_WORLD_WRITEABLE
+
+  - id: canglong.ios.keychain-always
+    languages: [swift]
+    message: Keychain 项目使用始终可访问属性
+    severity: ERROR
+    metadata:
+      cwe: "CWE-311"
+    pattern: kSecAttrAccessibleAlways

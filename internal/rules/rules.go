@@ -3,6 +3,8 @@
 package rules
 
 import (
+	"strings"
+
 	"github.com/canglong/canglong/internal/facts"
 	"github.com/canglong/canglong/internal/model"
 )
@@ -25,7 +27,11 @@ func ForDomainRound(p *facts.Program, domain string, round int) []model.Hypothes
 	case "crypto":
 		return crypto(p)
 	case "secret":
-		return secrets(p)
+		out := secrets(p)
+		if round >= 2 {
+			out = append(out, logLeaks(p)...)
+		}
+		return out
 	case "exposure":
 		return exposure(p)
 	default:
@@ -65,8 +71,66 @@ func Category(ruleID string) string {
 		return "template"
 	case "CL014":
 		return "orm"
+	case "CL015":
+		return "xss"
+	case "CL016":
+		return "auth"
+	case "CL017":
+		return "deserialization"
+	case "CL018":
+		return "log-leak"
+	case "CL019":
+		return "cookie"
 	case "CL020":
 		return "module"
+	case "CL021":
+		return "cors"
+	case "CL030", "CL031":
+		return "bounds"
+	case "CL032":
+		return "command"
+	case "CL033":
+		return "format"
+	case "CL040", "CL041", "CL060", "CL061":
+		return "copy-user"
+	case "CL042", "CL047":
+		return "alloc"
+	case "CL043", "CL050", "CL051":
+		return "ioctl"
+	case "CL044", "CL045":
+		return "lifetime"
+	case "CL046":
+		return "copy-user"
+	case "CL062":
+		return "deserialization"
+	case "CL070":
+		return "ipc"
+	case "CL071", "CL074", "CL082", "CL083", "CL084":
+		return "storage"
+	case "CL072", "CL080":
+		return "network"
+	case "CL073", "CL076", "CL085":
+		return "webview"
+	case "CL075":
+		return "injection"
+	case "CL077":
+		return "command"
+	case "CL081":
+		return "exposure"
+	case "CL090", "CL100", "CL111", "CL120":
+		return "command"
+	case "CL091", "CL104", "CL113", "CL123":
+		return "sql"
+	case "CL092", "CL101", "CL102", "CL112":
+		return "deserialization"
+	case "CL093":
+		return "xxe"
+	case "CL103", "CL110", "CL121":
+		return "eval"
+	case "CL114":
+		return "file"
+	case "CL122":
+		return "xss"
 	default:
 		return ""
 	}
@@ -93,6 +157,12 @@ func injection(p *facts.Program, round int) []model.Hypothesis {
 				continue
 			}
 			out = append(out, hyp(p, c, "CL014", "injection", "heuristic", "ORM 原始查询接收动态字符串", "medium", "CWE-89", []int{0}))
+		case "xss":
+			idx := xssIndexes(c)
+			if !nonConst(c, idx) {
+				continue
+			}
+			out = append(out, hyp(p, c, "CL015", "injection", "taint", "响应输出包含未转义的外部数据", "high", "CWE-79", idx))
 		case "template":
 			if round < 2 {
 				continue
@@ -106,6 +176,21 @@ func injection(p *facts.Program, round int) []model.Hypothesis {
 				sev = "high"
 			}
 			out = append(out, hyp(p, c, "CL013", "injection", "taint", "模板内容或输出数据来自外部输入", sev, "CWE-1336", idx))
+		case "deserialization":
+			if c.Sel == "Decode" {
+				continue
+			}
+			kind := "taint"
+			idx := deserIndexes(c)
+			title := "不可信数据进入反序列化"
+			if c.PkgPath == "encoding/xml" {
+				kind = "heuristic"
+				title = "XML 解码可能处理不可信数据"
+			}
+			if kind == "taint" && !nonConst(c, idx) {
+				continue
+			}
+			out = append(out, hyp(p, c, "CL017", "injection", kind, title, "high", "CWE-502", idx))
 		}
 	}
 	return out
@@ -151,6 +236,20 @@ func network(p *facts.Program) []model.Hypothesis {
 		}
 	}
 	for _, m := range p.Markers {
+		if m.Kind == "cors-star" {
+			fn := p.FuncByID(m.FuncID)
+			name := ""
+			if fn != nil {
+				name = fn.Name
+			}
+			out = append(out, model.Hypothesis{
+				RuleID: "CL021", Domain: "network", Kind: "structural", Source: "rule", Status: "open",
+				Category: "cors", Sink: m.Kind,
+				Title: "CORS 允许任意来源", Severity: "medium", CWE: "CWE-942",
+				File: m.File, Line: m.Line, FuncID: m.FuncID, FuncName: name, Evidence: m.Evidence,
+			})
+			continue
+		}
 		if m.Kind != "server-timeout" {
 			continue
 		}
@@ -241,6 +340,23 @@ func exposure(p *facts.Program) []model.Hypothesis {
 			File: m.File, Line: m.Line, FuncID: m.FuncID, FuncName: name, Evidence: m.Evidence,
 		})
 	}
+	out = append(out, authGaps(p)...)
+	for _, m := range p.Markers {
+		if m.Kind != "cookie-insecure" {
+			continue
+		}
+		fn := p.FuncByID(m.FuncID)
+		name := ""
+		if fn != nil {
+			name = fn.Name
+		}
+		out = append(out, model.Hypothesis{
+			RuleID: "CL019", Domain: "exposure", Kind: "structural", Source: "rule", Status: "open",
+			Category: "cookie", Sink: m.Kind,
+			Title: "Cookie 缺少 HttpOnly 或 Secure", Severity: "medium", CWE: "CWE-614",
+			File: m.File, Line: m.Line, FuncID: m.FuncID, FuncName: name, Evidence: m.Evidence,
+		})
+	}
 	return out
 }
 
@@ -309,6 +425,125 @@ func networkArgIndexes(c *facts.Call) []int {
 	}
 }
 
+func xssIndexes(c *facts.Call) []int {
+	switch c.Sel {
+	case "WriteString":
+		if c.PkgPath == "io" {
+			return []int{1}
+		}
+		return []int{0}
+	case "Fprintf", "Fprint", "Fprintln":
+		var idx []int
+		for i := 1; i < len(c.Args); i++ {
+			idx = append(idx, i)
+		}
+		return idx
+	default:
+		return []int{0}
+	}
+}
+
+// authGaps 标出可达的 HTTP 处理函数：它做了敏感操作，但函数内看不到鉴权信号。
+// 这是启发式，验证器最多给出待复核。
+func authGaps(p *facts.Program) []model.Hypothesis {
+	var out []model.Hypothesis
+	for i := range p.Funcs {
+		fn := &p.Funcs[i]
+		if !fn.Handler || !fn.Reachable || handlerHasAuth(p, fn.ID) || !handlerSensitive(p, fn.ID) {
+			continue
+		}
+		out = append(out, model.Hypothesis{
+			RuleID: "CL016", Domain: "exposure", Kind: "heuristic", Source: "rule", Status: "open",
+			Category: "auth", Sink: "auth-missing",
+			Title: "敏感处理函数未看到鉴权检查", Severity: "medium", CWE: "CWE-862",
+			File: fn.File, Line: fn.Line, FuncID: fn.ID, FuncName: fn.Name,
+			Evidence: "处理函数可达，且包含数据库、命令或文件操作，但没有看到会话、令牌或鉴权调用",
+		})
+	}
+	return out
+}
+
+func handlerSensitive(p *facts.Program, funcID string) bool {
+	for i := range p.Calls {
+		c := &p.Calls[i]
+		if c.FuncID != funcID {
+			continue
+		}
+		switch c.Category {
+		case "sql", "orm", "command", "file", "archive":
+			return true
+		}
+	}
+	return false
+}
+
+func handlerHasAuth(p *facts.Program, funcID string) bool {
+	for i := range p.Calls {
+		c := &p.Calls[i]
+		if c.FuncID != funcID {
+			continue
+		}
+		text := strings.ToLower(c.Sel + " " + c.Evidence + " " + c.LocalCallee)
+		for _, key := range []string{"authorization", "authenticate", "authorize", "session", "jwt", "middleware", "requireauth", "checkauth"} {
+			if strings.Contains(text, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func logLeaks(p *facts.Program) []model.Hypothesis {
+	var out []model.Hypothesis
+	for i := range p.Calls {
+		c := &p.Calls[i]
+		if c.Category != "log-leak" || !logHasSecret(c) {
+			continue
+		}
+		out = append(out, hyp(p, c, "CL018", "secret", "heuristic", "日志参数疑似包含凭据或令牌", "medium", "CWE-532", logIndexes(c)))
+	}
+	return out
+}
+
+func deserIndexes(c *facts.Call) []int {
+	if c.Sel == "NewDecoder" || c.Sel == "Unmarshal" {
+		return []int{0}
+	}
+	return nil
+}
+
+func logIndexes(c *facts.Call) []int {
+	var idx []int
+	for i := range c.Args {
+		idx = append(idx, i)
+	}
+	return idx
+}
+
+func logHasSecret(c *facts.Call) bool {
+	for _, a := range c.Args {
+		if secretWord(a.Text) {
+			return true
+		}
+		for _, id := range a.Idents {
+			if secretWord(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func secretWord(s string) bool {
+	l := strings.ToLower(s)
+	for _, key := range []string{"password", "passwd", "secret", "token", "api_key", "apikey", "authorization", "credential", "private_key"} {
+		if strings.Contains(l, key) {
+			return true
+		}
+	}
+	return false
+}
+
 func nonConst(c *facts.Call, indexes []int) bool {
 	for _, i := range indexes {
 		if i < 0 || i >= len(c.Args) {
@@ -352,8 +587,82 @@ func Remediation(ruleID string) string {
 		return "模板文本不能由外部输入决定。输出数据使用 html/template 的上下文自动转义，不要用 text/template 渲染不可信内容。"
 	case "CL014":
 		return "ORM 的 Raw/Where 等接口同样要使用参数占位，不要拼接外部输入。启发式命中需要人工确认实际数据流。"
+	case "CL015":
+		return "输出到页面之前按上下文转义。HTML 文本使用 html.EscapeString 或 html/template，不要把请求参数直接写入响应。"
+	case "CL016":
+		return "在处理函数或统一中间件里校验会话或令牌，未通过时直接拒绝。不要只依赖前端隐藏入口。"
+	case "CL017":
+		return "不要对不可信输入使用 gob 或 YAML 反序列化。改用带类型约束的 JSON，并限制输入大小。"
+	case "CL018":
+		return "日志里不要输出密码、令牌或密钥。需要关联请求时只记录不可逆的标识。"
+	case "CL019":
+		return "会话 Cookie 同时设置 HttpOnly 和 Secure，并按场景补上 SameSite。"
+	case "CL021":
+		return "CORS 只允许明确登记的来源，不要把 Access-Control-Allow-Origin 设为 *。"
 	case "CL020":
 		return "升级到 govulncheck 给出的已修复版本，并确认受影响符号确实出现在可达调用图中。"
+	case "CL030":
+		return "不要使用 gets。改为带长度限制的读取，并在写入前检查目标缓冲区大小。"
+	case "CL031":
+		return "改用带目标长度的拷贝函数，例如 strncpy、strlcpy 或 snprintf，并保证结尾写入 NUL。"
+	case "CL032":
+		return "不要把外部输入拼进 shell 命令。使用参数数组调用固定程序，并限制允许的子命令。"
+	case "CL033":
+		return "格式化字符串必须是常量。外部输入只能作为普通参数传入，不能当作格式串。"
+	case "CL040", "CL041", "CL060", "CL061":
+		return "从用户态拷贝前检查长度不超过目标缓冲区，并处理拷贝失败。优先使用带上限的封装。"
+	case "CL042":
+		return "分配前限制大小上限，检查乘法溢出，失败路径释放已获得的资源。"
+	case "CL043":
+		return "特权 ioctl 在处理前检查 capability 或等价权限，未授权直接拒绝。"
+	case "CL050", "CL051":
+		return "METHOD_NEITHER 必须先 ProbeForRead/ProbeForWrite，并在结构化异常处理中访问用户缓冲区。"
+	case "CL062":
+		return "不要对不可信输入做 IOKit XML 反序列化。限制来源、大小和允许的对象类型。"
+	case "CL044":
+		return "释放后立即把指针置空，后续路径不要再解引用。需要继续使用时重新分配。"
+	case "CL045":
+		return "释放后把指针置空，避免同一块内存进入释放路径两次。"
+	case "CL046":
+		return "检查 copy_from_user 或 copyin 的返回值，失败时停止使用目标缓冲区。"
+	case "CL047":
+		return "分配大小的乘法改用 array_size、struct_size 或显式溢出检查，并限制上限。"
+	case "CL070":
+		return "导出组件设置签名级或应用内权限，不需要对外暴露的组件把 exported 设为 false。"
+	case "CL071":
+		return "关闭 allowBackup，或用备份规则排除凭据和隐私数据。"
+	case "CL072":
+		return "发布包关闭 debuggable 和明文流量，网络只走 TLS。"
+	case "CL073", "CL076", "CL085":
+		return "不要向不可信页面暴露原生接口。必须启用脚本时限制来源并关闭不需要的桥接。"
+	case "CL074":
+		return "使用 MODE_PRIVATE，敏感数据放入加密存储或系统密钥库。"
+	case "CL075":
+		return "Android 查询使用占位符参数，不要拼接外部输入。"
+	case "CL077":
+		return "不要把外部输入传给 Runtime.exec 或 shell。使用固定命令和参数数组。"
+	case "CL080":
+		return "保持 App Transport Security 默认限制，只为明确域名配置例外。"
+	case "CL081":
+		return "发布包关闭 get-task-allow，避免调试器附着。"
+	case "CL082", "CL084":
+		return "令牌和口令放入 Keychain，并使用设备解锁后才可访问的属性。"
+	case "CL083":
+		return "不要把口令或令牌写入系统粘贴板。"
+	case "CL090", "CL100", "CL111", "CL120":
+		return "不要把外部输入传给 shell。使用参数数组调用固定程序，并限制允许的子命令。"
+	case "CL091", "CL104", "CL113", "CL123":
+		return "使用占位符或预编译语句，不要把外部输入拼进 SQL 文本。"
+	case "CL092", "CL101", "CL102", "CL112":
+		return "不要对不可信输入做原生反序列化。改用带类型约束的数据格式，并限制输入大小。"
+	case "CL093":
+		return "关闭 XML 外部实体和 DTD，只解析受信任的文档。"
+	case "CL103", "CL110", "CL121":
+		return "不要对外部输入使用 eval、exec 或 assert。改为明确的解析或命令分发。"
+	case "CL114":
+		return "包含路径只允许预先登记的文件名，拒绝目录穿越和外部路径。"
+	case "CL122":
+		return "不要把外部输入写入 innerHTML。使用 textContent 或按上下文转义。"
 	default:
 		return "对照证据复核数据流。在验证通过前，不要把它当作已确认漏洞。"
 	}

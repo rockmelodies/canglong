@@ -19,16 +19,19 @@ const (
 
 // Profile is the pre-flight language/build summary.
 type Profile struct {
-	Languages  []string `json:"languages"`
-	GoFiles    int      `json:"go_files"`
-	JavaFiles  int      `json:"java_files"`
-	PyFiles    int      `json:"python_files"`
-	PHPFiles   int      `json:"php_files"`
-	JSFiles    int      `json:"js_files"`
-	BuildFiles []string `json:"build_files"`
-	Frameworks []string `json:"frameworks"`
-	Supported  bool     `json:"supported"`
-	Reason     string   `json:"reason,omitempty"`
+	Languages   []string `json:"languages"`
+	GoFiles     int      `json:"go_files"`
+	JavaFiles   int      `json:"java_files"`
+	PyFiles     int      `json:"python_files"`
+	PHPFiles    int      `json:"php_files"`
+	JSFiles     int      `json:"js_files"`
+	CFiles      int      `json:"c_files"`
+	MobileFiles int      `json:"mobile_files"`
+	NativeOS    []string `json:"native_os,omitempty"`
+	BuildFiles  []string `json:"build_files"`
+	Frameworks  []string `json:"frameworks"`
+	Supported   bool     `json:"supported"`
+	Reason      string   `json:"reason,omitempty"`
 }
 
 // Workspace is one isolated audit target.
@@ -79,10 +82,10 @@ type LocalInput struct {
 
 // Inspection is the pre-flight result.
 type Inspection struct {
-	Profile    Profile  `json:"profile"`
+	Profile    Profile    `json:"profile"`
 	Tree       []TreeNode `json:"tree"`
-	BuildFiles []string `json:"build_files"`
-	Frameworks []string `json:"frameworks"`
+	BuildFiles []string   `json:"build_files"`
+	Frameworks []string   `json:"frameworks"`
 }
 
 // MarshalProfile is a small helper for event payloads.

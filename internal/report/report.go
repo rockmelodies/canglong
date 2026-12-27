@@ -94,6 +94,12 @@ func Markdown(res *model.Result) string {
 	for _, f := range res.Findings {
 		fmt.Fprintf(&b, "### %s %s\n\n", sevLabel(f.Severity), f.Title)
 		fmt.Fprintf(&b, "- 状态：%s\n- 规则：%s\n- CWE：%s\n- 位置：`%s:%d` `%s`\n- 可达：%t\n", statusLabel(f.Status), f.RuleID, f.CWE, f.File, f.Line, f.Function, f.Reachable)
+		cvss := cvssFor(f)
+		epss := epssFor(f)
+		if cvss.Score > 0 || cvss.Vector != "" {
+			fmt.Fprintf(&b, "- CVSS %.1f：`%s`\n", cvss.Score, cvss.Vector)
+		}
+		fmt.Fprintf(&b, "- EPSS 概率 %.2f%% / 分位 %.1f%%（%s，离线估计）\n", epss.Score*100, epss.Percentile*100, epss.Source)
 		if f.Source != "" {
 			fmt.Fprintf(&b, "- 假设来源：%s\n", f.Source)
 		}
@@ -110,6 +116,47 @@ func Markdown(res *model.Result) string {
 		fmt.Fprintf(&b, "- 修复：%s\n\n", f.Remediation)
 		if f.Narrative != "" {
 			fmt.Fprintf(&b, "- 修复叙述：%s\n\n", f.Narrative)
+		}
+		if len(f.Reproduction) > 0 {
+			b.WriteString("#### 复现过程\n\n")
+			for _, step := range f.Reproduction {
+				fmt.Fprintf(&b, "1. %s\n", step)
+			}
+			b.WriteString("\n")
+		}
+		if f.PoC != nil {
+			if f.PoC.Script != "" {
+				fmt.Fprintf(&b, "#### 复现 PoC（%s）\n\n```python\n%s\n```\n\n", f.PoC.Engine, f.PoC.Script)
+			}
+			if f.PoC.Status != "" || f.PoC.Target != "" {
+				verify := "未验证"
+				if f.PoC.Verified {
+					verify = "已验证"
+				} else if f.PoC.Status == "failed" {
+					verify = "验证失败"
+				}
+				fmt.Fprintf(&b, "**验证状态**：%s（%s）", verify, f.PoC.Status)
+				if f.PoC.Target != "" {
+					fmt.Fprintf(&b, "，目标 `%s`", f.PoC.Target)
+				}
+				b.WriteString("\n\n")
+			}
+			if f.PoC.Output != "" {
+				fmt.Fprintf(&b, "**验证输出**：\n\n```\n%s\n```\n\n", f.PoC.Output)
+			}
+			if f.PoC.Screenshot != "" {
+				fmt.Fprintf(&b, "**复现截图**：`%s`\n\n", f.PoC.Screenshot)
+			}
+			if f.PoC.Pcap != "" {
+				fmt.Fprintf(&b, "#### 验证抓包（pcap）\n\n```\n%s\n```\n\n", f.PoC.Pcap)
+			}
+			if len(f.PoC.Suricata) > 0 {
+				b.WriteString("#### Suricata 检测规则\n\n```suricata\n")
+				for _, r := range f.PoC.Suricata {
+					fmt.Fprintf(&b, "%s\n", r)
+				}
+				b.WriteString("```\n\n")
+			}
 		}
 	}
 	if len(res.Approvals) > 0 {

@@ -5,6 +5,7 @@ const NAV = [
   ["reports", "/reports", "报告中心", "doc"],
   ["llm", "/llm", "AI 模型", "brain"],
   ["mcp", "/mcp", "执行节点", "plug"],
+  ["caps", "/caps", "能力矩阵", "radar"],
   ["kb", "/kb", "知识库", "book"],
   ["approvals", "/approvals", "审批门", "shield"],
   ["users", "/users", "用户管理", "users"],
@@ -37,6 +38,7 @@ const state = {
   llm: { providers: [], routes: {}, usage: { totals: {}, rows: [] } },
   mcp: { servers: [], workers: [], tools: [] },
   kb: [],
+  caps: { capabilities: [], providers: {} },
   wizard: { step: 1, source: "local", workspace: null, tree: [], paths: [], domains: ["all"], mode: "deep", budget: 180, rounds: 0, providers: [], mcp: [], mcpIDs: [], changedOnly: false, error: "" },
   showRejected: false,
   collapsed: localStorage.getItem("canglong-collapsed") === "1",
@@ -54,6 +56,7 @@ const ICONS = {
   brain: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 4a3 3 0 0 0-3 3v1a3 3 0 0 0 0 5v1a3 3 0 0 0 3 3"/><path d="M15 4a3 3 0 0 1 3 3v1a3 3 0 0 1 0 5v1a3 3 0 0 1-3 3"/><path d="M12 4v16M9 8h3M12 12h3M9 16h3"/></svg>',
   plug: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 3v6M15 3v6M7 9h10v3a5 5 0 0 1-10 0V9z"/><path d="M12 17v4"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22V5.5z"/><path d="M4 5.5V22M8 7h8M8 11h8"/></svg>',
+  radar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12l4.5-4.5"/><line x1="3" y1="3" x2="7" y2="7"/></svg>',
   doc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6z"/><path d="M14 3v6h6M9 13h6M9 17h6"/></svg>',
   sun: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>',
   menu: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
@@ -136,7 +139,7 @@ function renderShell() {
     <button class="icon-btn" id="collapse" title="折叠导航">${ICONS.menu}</button>
     <div class="crumb" id="crumb"></div>
     <div class="spacer"></div>
-    <span class="who">${esc(state.user?.display_name || "")} · ${esc(roleText(state.user?.role))}</span>
+    <span class="who"><span class="avatar">${esc((state.user?.display_name || state.user?.username || "?").slice(0, 1))}</span>${esc(state.user?.display_name || "")} · ${esc(roleText(state.user?.role))}</span>
     <button class="btn-ghost" id="password">修改口令</button>
     <button class="btn-ghost" id="logout">退出</button>
     <button class="icon-btn" id="theme" title="切换主题">${ICONS.sun}</button>
@@ -167,7 +170,7 @@ function renderShell() {
 }
 
 function titleOf() {
-  const map = { dashboard: "总览", audits: "审计任务", findings: "发现", reports: "报告中心", llm: "AI 模型", mcp: "执行节点", kb: "知识库", approvals: "审批门", users: "用户管理", evolution: "进化", architecture: "架构" };
+  const map = { dashboard: "总览", audits: "审计任务", findings: "发现", reports: "报告中心", llm: "AI 模型", mcp: "执行节点", caps: "能力矩阵", kb: "知识库", approvals: "审批门", users: "用户管理", evolution: "进化", architecture: "架构" };
   if (state.route.name === "engagement") return state.detail?.engagement?.name || "审计任务";
   return map[state.route.name] || "苍龙";
 }
@@ -185,6 +188,7 @@ function renderPage() {
     reports: viewReports,
     llm: viewLLM,
     mcp: viewMCP,
+    caps: viewCaps,
     kb: viewKB,
     approvals: viewApprovals,
     users: viewUsers,
@@ -214,6 +218,7 @@ function viewDashboard() {
       ${stat("未覆盖", uncovered, "warn")}
       ${stat("精确率", pct(prec), "gold")}
     </div>
+    ${dashboardInsights()}
     <div class="grid split" style="margin-top:16px">
       <section class="card"><div class="label">严重度分布</div>${severityBars(sev)}</section>
       <section class="card"><div class="label">裁决构成</div>${verdictSplit({ confirmed, likely, rejected })}</section>
@@ -231,6 +236,7 @@ function viewDashboard() {
     </div>`;
 }
 const SEV_ORDER = ["critical", "high", "medium", "low", "info"];
+const CAPS = [["whitebox", "白盒审计"], ["web-blackbox", "Web 黑盒"], ["rev", "二进制逆向"], ["pwn", "PWN 利用"], ["social", "仿真社工"], ["agent-vuln", "Agent 漏洞"]];
 function severityBars(counts) {
   const total = SEV_ORDER.reduce((n, s) => n + (counts[s] || 0), 0);
   if (!total) return `<div class="empty">还没有发现。</div>`;
@@ -271,6 +277,19 @@ function donutSVG(data, total) {
 }
 function stat(label, value, cls) {
   return `<section class="card stat ${cls}"><span>${label}</span><b>${esc(value)}</b></section>`;
+}
+function dashboardInsights() {
+  const running = state.list.filter((x) => x.status === "running");
+  const failed = state.list.filter((x) => x.status === "failed" || x.status === "unsupported");
+  const pending = (state.approvals || []).filter((r) => r.approval?.status === "pending");
+  const uncovered = state.list.reduce((n, x) => n + (x.uncovered || 0), 0);
+  const items = [];
+  if (running.length) items.push(["warn", "有任务正在跑", `${running.length} 个审计还没结束，打开任务页看阶段。`, "/audits"]);
+  if (pending.length) items.push(["warn", "审批门有待处理", `${pending.length} 条高影响项在等签收或放行。`, "/approvals"]);
+  if (uncovered) items.push(["warn", "覆盖账本有缺口", `${uncovered} 个汇点面还没有对应假设，不能当成干净。`, "/audits"]);
+  if (failed.length) items.push(["warn", "有任务没有完成", `${failed.length} 个任务失败或语言不受支持。`, "/audits"]);
+  if (!items.length) items.push(["ok", "当前没有卡住的事项", state.list.length ? "没有进行中的任务，也没有待审批。" : "还没有审计。点右上角新建一次。", state.list.length ? "/audits" : "/dashboard"]);
+  return `<div class="insights">${items.map(([cls, title, detail, href]) => `<button class="insight ${cls}" data-href="${href}"><b>${esc(title)}</b><span>${esc(detail)}</span></button>`).join("")}</div>`;
 }
 
 function viewAudits() {
@@ -707,6 +726,158 @@ async function saveMCPTools(id, modal) {
   } catch (err) { toast(err.message); }
 }
 
+function viewCaps() {
+  const data = state.caps || { capabilities: [], providers: {} };
+  const rows = (data.capabilities || []).map((c) => {
+    const providers = (data.providers || {})[c.id] || [];
+    const ready = providers.length > 0;
+    return `<tr>
+      <td><b>${esc(c.name)}</b><div class="mono small">${esc(c.id)}</div></td>
+      <td>${esc(c.category)}</td>
+      <td class="small">${esc(c.description)}</td>
+      <td>${c.approval ? `<span class="pill warn">需放行</span>` : `<span class="pill done">自动</span>`}</td>
+      <td>${ready ? providers.map((p) => `<span class="pill info">${esc(p)}</span>`).join(" ") : `<span class="pill pending">待接入</span>`}</td>
+      <td>${["web-blackbox", "rev", "pwn", "agent-vuln"].includes(c.id) && ready && can("campaign:run") ? `<button class="btn-ghost" data-cap-probe="${esc(c.id)}">探测</button>` : ""}</td>
+    </tr>`;
+  }).join("");
+  return `
+    <div class="page-head"><div><h1>能力矩阵</h1><p>全链路攻防按能力方向挂载到统一总线。白盒、黑盒、逆向、PWN 与 Agent 漏洞检测已接入，社工待接入，执行类动作需放行。</p></div></div>
+    <section class="card">
+      <table><thead><tr><th>能力</th><th>类别</th><th>说明</th><th>门槛</th><th>提供者</th><th></th></tr></thead><tbody>
+        ${rows || `<tr><td colspan="6" class="empty">能力目录为空。</td></tr>`}
+      </tbody></table>
+    </section>
+    <div id="cap-probe-slot"></div>`;
+}
+function openCapProbe(id) {
+  const slot = document.getElementById("cap-probe-slot");
+  if (!slot) return;
+  if (id === "rev") {
+    slot.innerHTML = `<section class="card" style="margin-top:16px">
+      <div class="label">二进制逆向事实层（静态解析）</div>
+      <div class="grid-form" style="margin-top:12px">
+        <label class="span-2">二进制路径<input id="cap-path" type="text" placeholder="F:\\path\\to\\binary" /></label>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn-ghost" id="cap-cancel">收起</button>
+        <button class="btn" id="cap-run">提取事实</button>
+      </div>
+      <div id="cap-result"></div>
+    </section>`;
+  } else if (id === "pwn") {
+    slot.innerHTML = `<section class="card" style="margin-top:16px">
+      <div class="label">PWN 利用规划（确定性策略，不执行）</div>
+      <div class="grid-form" style="margin-top:12px">
+        <label class="span-2">二进制路径<input id="cap-path" type="text" placeholder="F:\\path\\to\\binary" /></label>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn-ghost" id="cap-cancel">收起</button>
+        <button class="btn" id="cap-run">生成利用规划</button>
+      </div>
+      <div id="cap-result"></div>
+    </section>`;
+  } else if (id === "agent-vuln") {
+    slot.innerHTML = `<section class="card" style="margin-top:16px">
+      <div class="label">Agent 产品漏洞检测（确定性规则）</div>
+      <div class="grid-form" style="margin-top:12px">
+        <label class="span-2">系统提示<textarea id="cap-system" rows="4" placeholder="粘贴被审计 Agent 的系统提示 / 指令"></textarea></label>
+        <label class="span-2">工具定义（可选 JSON 数组）<textarea id="cap-tools" rows="3" placeholder='[{"name":"run_shell","description":"执行命令","unsafe":true,"permissions":["shell"]}]'></textarea></label>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn-ghost" id="cap-cancel">收起</button>
+        <button class="btn" id="cap-run">审计</button>
+      </div>
+      <div id="cap-result"></div>
+    </section>`;
+  } else {
+    slot.innerHTML = `<section class="card" style="margin-top:16px">
+      <div class="label">Web 黑盒探测（nuclei）</div>
+      <div class="grid-form" style="margin-top:12px">
+        <label>目标 URL<input id="cap-target" type="text" placeholder="http://target:8000" /></label>
+        <label>Severity<input id="cap-severity" type="text" value="critical,high,medium" /></label>
+        <label class="span-2">模板（可选）<input id="cap-templates" type="text" placeholder="留空使用 nuclei 默认模板" /></label>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn-ghost" id="cap-cancel">收起</button>
+        <button class="btn" id="cap-run">运行探测</button>
+      </div>
+      <div id="cap-result"></div>
+    </section>`;
+  }
+  slot.querySelector("#cap-cancel").onclick = () => { slot.innerHTML = ""; };
+  slot.querySelector("#cap-run").onclick = () => runCapProbe(id, slot);
+}
+async function runCapProbe(id, slot) {
+  const result = slot.querySelector("#cap-result");
+  result.innerHTML = `<div class="muted small">运行中…</div>`;
+  try {
+    if (id === "rev") {
+      const path = slot.querySelector("#cap-path").value.trim();
+      if (!path) { toast("请填写二进制路径"); return; }
+      const data = await api(`/api/capabilities/rev/probe`, { method: "POST", body: JSON.stringify({ path }) });
+      result.innerHTML = renderBinFacts(data);
+      return;
+    }
+    if (id === "pwn") {
+      const path = slot.querySelector("#cap-path").value.trim();
+      if (!path) { toast("请填写二进制路径"); return; }
+      const data = await api(`/api/capabilities/pwn/probe`, { method: "POST", body: JSON.stringify({ path }) });
+      result.innerHTML = renderPwnPlan(data);
+      return;
+    }
+    if (id === "agent-vuln") {
+      const system = slot.querySelector("#cap-system").value.trim();
+      if (!system) { toast("请填写系统提示"); return; }
+      let tools = [];
+      const raw = slot.querySelector("#cap-tools").value.trim();
+      if (raw) { try { tools = JSON.parse(raw); } catch { toast("工具定义不是有效 JSON"); return; } }
+      const data = await api(`/api/capabilities/agent-vuln/probe`, { method: "POST", body: JSON.stringify({ system, tools }) });
+      result.innerHTML = renderAgentFindings(data);
+      return;
+    }
+    const target = slot.querySelector("#cap-target").value.trim();
+    if (!target) { toast("请填写目标 URL"); return; }
+    const data = await api(`/api/capabilities/web-blackbox/probe`, { method: "POST", body: JSON.stringify({
+      target, severity: slot.querySelector("#cap-severity").value.trim(),
+      templates: slot.querySelector("#cap-templates").value.trim(),
+    }) });
+    const hits = data.results || [];
+    result.innerHTML = `<div class="label" style="margin-top:12px">命中 ${data.matched || hits.length} 条</div>
+      ${hits.length ? `<table style="margin-top:8px"><thead><tr><th>模板</th><th>名称</th><th>级别</th><th>位置</th></tr></thead><tbody>
+        ${hits.map((h) => `<tr><td class="mono">${esc(h.template_id)}</td><td>${esc(h.name)}</td><td><span class="pill ${esc(h.severity)}">${esc(sevText(h.severity))}</span></td><td class="mono small">${esc(h.matched_at)}</td></tr>`).join("")}
+      </tbody></table>` : `<div class="empty">没有命中。</div>`}`;
+  } catch (err) { result.innerHTML = `<div class="pill rejected" style="margin-top:12px">${esc(err.message)}</div>`; }
+}
+function renderPwnPlan(d) {
+  return `<div class="grid" style="margin-top:12px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
+      <section class="card stat"><span>架构</span><b>${esc(d.arch)} · ${esc(d.bits)} 位</b></section>
+      <section class="card stat"><span>策略</span><b>${esc(d.strategy)}</b></section>
+    </div>
+    <div class="label" style="margin-top:12px">选择理由</div><p class="small muted">${esc(d.reason || "")}</p>
+    ${(d.steps || []).length ? `<div class="label" style="margin-top:12px">利用步骤</div><ol class="list">${d.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ol>` : ""}
+    ${d.template ? `<div class="label" style="margin-top:12px">pwntools 模板</div><pre class="code">${esc(d.template)}</pre>` : ""}`;
+}
+function renderAgentFindings(d) {
+  const fs = d.findings || [];
+  return `<div class="label" style="margin-top:12px">命中 ${d.count || fs.length} 条</div>
+    ${fs.length ? fs.map((f) => `<section class="card" style="margin-top:8px">
+      <div><span class="pill ${esc(f.severity)}">${esc(sevText(f.severity))}</span> <span class="pill info">${esc(f.kind)}</span> <b>${esc(f.title)}</b></div>
+      <p class="small muted" style="margin-top:6px">${esc(f.detail)}</p>
+      <div class="mono small" style="margin-top:6px">证据：${esc(f.evidence)}</div>
+      <p class="small" style="margin-top:6px">修复：${esc(f.remediation)}</p>
+    </section>`).join("") : `<div class="empty" style="margin-top:8px">未命中已知规则。</div>`}`;
+}
+function renderBinFacts(d) {
+  const bits = [["格式", d.format], ["架构", `${d.arch} · ${d.bits} 位`], ["NX", d.nx ? "开" : "关"], ["PIE", d.pie ? "开" : "关"], ["RELRO", d.relro], ["Canary", d.canary ? "开" : "关"], ["Fortify", d.fortify ? "开" : "关"]];
+  return `<div class="grid" style="margin-top:12px;grid-template-columns:repeat(auto-fit,minmax(120px,1fr))">
+      ${bits.map(([k, v]) => `<section class="card stat"><span>${k}</span><b>${esc(v)}</b></section>`).join("")}
+    </div>
+    ${(d.dangerous || []).length ? `<div class="label" style="margin-top:12px">危险函数</div><div class="checks">${d.dangerous.map((x) => `<span class="pill warn">${esc(x)}</span>`).join(" ")}</div>` : ""}
+    ${(d.imports || []).length ? `<div class="label" style="margin-top:12px">导入（前 40）</div><div class="mono small">${esc((d.imports || []).slice(0, 40).join(" "))}</div>` : ""}
+    ${(d.strings || []).length ? `<div class="label" style="margin-top:12px">关注字符串</div><div class="mono small">${esc((d.strings || []).join("  "))}</div>` : ""}
+    ${(d.notes || []).length ? `<div class="label" style="margin-top:12px">提示</div><ul class="list">${d.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}`;
+}
+
 function viewKB() {
   if (!can("kb:read")) return `<section class="card"><div class="empty">当前角色不能查看知识库。</div></section>`;
   const cards = state.kb || [];
@@ -806,11 +977,11 @@ function viewUsers() {
   if (!can("user:read")) return `<section class="card"><div class="empty">当前角色不能管理用户。</div></section>`;
   return `
     <div class="page-head"><div><h1>用户管理</h1><p>角色决定操作，团队、路径和许可级别决定能不能碰到这一条任务。</p></div>
-      ${can("user:write") ? `<button class="btn" id="new-user">新建用户</button>` : ""}</div>
+      <div class="actions">${can("user:write") ? `<button class="btn" id="new-user">新建用户</button>` : ""}</div></div>
     <section class="card"><table><thead><tr><th>用户</th><th>角色</th><th>团队</th><th>许可</th><th>路径范围</th><th>状态</th><th></th></tr></thead><tbody>
       ${(state.users || []).map((u) => `<tr>
-        <td><b>${esc(u.display_name)}</b><div class="mono">${esc(u.username)}</div></td>
-        <td>${esc(roleText(u.role))}</td>
+        <td><div class="user-cell"><span class="avatar">${esc((u.display_name || u.username || "?").slice(0, 1))}</span><span><b>${esc(u.display_name)}</b><div class="mono">${esc(u.username)}</div></span></div></td>
+        <td><span class="pill info">${esc(roleText(u.role))}</span></td>
         <td>${esc(u.team || "—")}</td>
         <td>${esc(clearanceText(u.clearance))}</td>
         <td class="small">${esc((u.scopes || []).join("，") || "不限制")}</td>
@@ -840,7 +1011,7 @@ function viewEvolution() {
       <td><span class="pill ${a.stage === "PENDING_PR" ? "pending" : a.stage === "RETIRED" ? "rejected" : "done"}">${esc(STAGE_TEXT[a.stage] || a.stage)}</span></td>
       <td>${a.hits || 0}</td>
       <td class="small">${esc(a.rejection || a.body || "")}</td>
-      <td>${a.stage === "PENDING_PR" && can("user:write") ? `<button class="btn" data-evo-accept="${esc(a.id)}">合入</button>` : ""}${a.stage === "HARDENED_CODE" && can("user:write") ? `<button class="btn-ghost" data-evo-publish="${esc(a.id)}">发布</button>` : ""}</td>
+      <td class="cell-actions">${a.stage === "PENDING_PR" && can("user:write") ? `<button class="btn" data-evo-accept="${esc(a.id)}">合入</button>` : ""}${a.stage === "HARDENED_CODE" && can("user:write") ? `<button class="btn-ghost" data-evo-publish="${esc(a.id)}">发布</button>` : ""}</td>
     </tr>`).join("");
   return `
     <div class="page-head"><div><h1>进化</h1><p>候选先在断网的正负样本上和当前检测器对比。打平的不晋升；只有帕累托更优或需要权衡的才进入审阅。发布只写规则目录。</p>
@@ -883,7 +1054,7 @@ function viewArchitecture() {
   const items = [
     ["规划器", "按导入和结构标记把审计拆成领域目标，不给执行器逐步指令。"],
     ["编排器", "第一轮跑高信号规则，后续轮次展开 ORM、模板等启发式规则；没有新假设时提前收口。"],
-    ["执行器", "注入、路径、网络、密码学、凭据、暴露面、供应链并行产生假设。"],
+    ["执行器", "注入、路径、网络、密码学、凭据、暴露面、供应链并行产生假设，并扫描用户态 C、操作系统内核、Android / iOS，以及 Java / Python / PHP / JS。"],
     ["验证器", "重放调用、常量参数、清理函数、污点和入口可达性。常量汇点直接驳回。"],
     ["覆盖账本", "把汇点面和假设对账。有汇点面却没有假设的类别记为未覆盖，不能算干净。"],
     ["裁决器", "只有确认或待复核能成为发现。外部扫描和启发式规则不能单独升级为确认。"],
@@ -898,8 +1069,11 @@ function viewArchitecture() {
     <section class="card prose" style="margin-top:16px">
       <h2>事实从哪里来</h2>
       <ul class="list">
-        <li>标准库语法树、包内与跨函数污点传播、清理函数识别、从 main / init / HTTP 处理函数出发的可达性。</li>
-        <li>可选的 govulncheck 与 gosec。前者可以成为供应链发现，后者只保留为待复核假设。</li>
+        <li>标准库语法树、包内与本模块跨包污点传播、清理函数识别、从 main / init / HTTP 处理函数出发的可达性。</li>
+        <li>C/C++ 原生扫描覆盖用户态无界拷贝，以及 Linux copy_from_user、Windows METHOD_NEITHER、XNU/BSD copyin 等内核入口。验证器会重读源码行。</li>
+        <li>Android / iOS 扫描覆盖导出组件、备份与调试开关、明文传输、WebView 桥接、Keychain 属性和 ATS 任意加载。验证器会重读清单与源码。</li>
+        <li>Java / Python / PHP / JS 原生扫描覆盖命令执行、动态 SQL、反序列化和 eval。验证器会重读源码行。</li>
+        <li>可选的 govulncheck、gosec，以及 npm audit / pip-audit。govulncheck 可以成为供应链发现，其余外部扫描只保留为待复核假设。</li>
         <li>若配置了 OpenAI 兼容接口，模型可以给发现补写修复叙述或复核意见，不能改裁决。</li>
       </ul>
     </section>`;
@@ -1113,6 +1287,7 @@ function memoryGraph(mem) {
 }
 
 function bindPage(root) {
+  root.querySelectorAll("[data-href]").forEach((btn) => btn.onclick = () => go(btn.dataset.href));
   root.querySelectorAll("[data-open]").forEach((btn) => btn.onclick = () => go("/engagement/" + btn.dataset.open + "/overview"));
   root.querySelectorAll("[data-tab]").forEach((btn) => btn.onclick = () => go(`/engagement/${state.route.id}/${btn.dataset.tab}`));
   root.querySelectorAll("[data-filter]").forEach((btn) => btn.onclick = () => { state.filter = btn.dataset.filter; renderPage(); });
@@ -1145,13 +1320,14 @@ function bindPage(root) {
   const newKB = root.querySelector("#new-kb");
   if (newKB) newKB.onclick = () => openKBCard(null);
   root.querySelectorAll("[data-kb-del]").forEach((btn) => btn.onclick = () => deleteKBCard(btn.dataset.kbDel));
+  root.querySelectorAll("[data-cap-probe]").forEach((btn) => btn.onclick = () => openCapProbe(btn.dataset.capProbe));
   if (state.route.tab === "events") initEventStream();
 }
 
 async function openCreate() {
   state.wizard = {
     step: 1, source: "local", workspace: null, tree: [], paths: [], domains: ["all"],
-    tactical: [], mode: "deep", budget: 180, rounds: 0, providers: [], mcp: [], mcpIDs: [], changedOnly: false, error: "",
+    tactical: [], mode: "deep", budget: 180, rounds: 0, providers: [], mcp: [], mcpIDs: [], changedOnly: false, error: "", caps: [],
   };
   try {
     const [providers, mcp] = await Promise.all([
@@ -1246,12 +1422,14 @@ function wizardStep2(w) {
   const ws = w.workspace;
   if (!ws) return `<section class="card"><div class="empty">工作区未就绪。</div></section>`;
   const p = ws.profile || {};
-  const domains = [["injection", "注入 / SQLi / 命令"], ["path", "路径穿越 / 压缩条目"], ["network", "SSRF / 重定向 / 超时"], ["crypto", "弱加密 / 随机数 / TLS"], ["secret", "硬编码凭据"], ["exposure", "过宽权限"], ["supply", "供应链"]];
+  const domains = [["injection", "注入 / SQLi / 命令 / 反序列化"], ["path", "路径穿越 / 压缩条目"], ["network", "SSRF / 重定向 / 超时 / CORS"], ["crypto", "弱加密 / 随机数 / TLS"], ["secret", "硬编码凭据 / 日志泄露"], ["exposure", "过宽权限 / Cookie / 鉴权"], ["supply", "供应链"]];
   const packs = [["web-injection", "Web 注入"], ["ssrf", "SSRF 与出站"], ["traversal", "路径穿越"], ["authz", "认证 / 越权"], ["deserialization", "反序列化"], ["secrets", "硬编码凭据"]];
   return `<section class="card">
     <div class="grid stats">
       ${stat("语言", (p.languages || []).join(" / ") || "未识别", "")}
       ${stat("Go 文件", p.go_files || 0, "ok")}
+      ${stat("C/C++ 文件", p.c_files || 0, "")}
+      ${stat("移动端文件", p.mobile_files || 0, "")}
       ${stat("框架", (p.frameworks || []).join(" / ") || "—", "")}
       ${stat("变更文件", (ws.changed_files || []).length, "gold")}
     </div>
@@ -1294,6 +1472,11 @@ function wizardStep3(w) {
       <label>编排轮次（0 = 按模式）<input id="wz-rounds" type="number" min="0" max="8" value="${w.rounds || 0}" /></label>
       <label>模型供应商<select id="wz-provider"><option value="">自动 / 环境变量</option>${providers.map((p) => `<option value="${esc(p.id)}" ${w.provider === p.id ? "selected" : ""}>${esc(p.name)} · ${esc(p.model)}</option>`).join("")}</select></label>
     </div>
+    <div class="label" style="margin-top:14px">能力方向</div>
+    <div class="checks wz-checks">
+      ${CAPS.map(([id, name]) => `<label><input type="checkbox" data-wz-cap="${id}" ${(w.caps || []).includes(id) ? "checked" : ""}/>${name}</label>`).join("")}
+    </div>
+    <p class="muted small">不选表示使用默认白盒流水线。Web 黑盒 / PWN 等执行类能力需要后续放行。</p>
     <div class="label" style="margin-top:14px">MCP / Hermes 执行节点</div>
     <div class="checks wz-checks">
       ${mcp.length ? mcp.map((s) => `<label><input type="checkbox" data-wz-mcp="${esc(s.id)}" ${w.mcpIDs?.includes(s.id) ? "checked" : ""}/>${esc(s.name)} <span class="muted small">${esc(s.transport)}</span></label>`).join("") : `<span class="muted small">没有已配置的 MCP 节点</span>`}
@@ -1341,6 +1524,11 @@ function bindWizard() {
     const set = new Set(state.wizard.mcpIDs || []);
     if (box.checked) set.add(box.dataset.wzMcp); else set.delete(box.dataset.wzMcp);
     state.wizard.mcpIDs = Array.from(set);
+  });
+  modal.querySelectorAll("[data-wz-cap]").forEach((box) => box.onchange = () => {
+    const set = new Set(state.wizard.caps || []);
+    if (box.checked) set.add(box.dataset.wzCap); else set.delete(box.dataset.wzCap);
+    state.wizard.caps = Array.from(set);
   });
   const changedOnly = modal.querySelector("#wz-changed-only");
   if (changedOnly) changedOnly.onchange = () => { state.wizard.changedOnly = changedOnly.checked; };
@@ -1470,6 +1658,7 @@ async function startWizardAudit(modal) {
         mcp_server_ids: w.mcpIDs || [],
         llm_provider_id: modal.querySelector("#wz-provider")?.value || "",
         changed_only: !!w.changedOnly,
+        capabilities: w.caps || [],
       }),
     });
     closeModal();
@@ -1520,11 +1709,19 @@ function renderFindingDrawer(fr) {
     <h2>${esc(f.title)}</h2>
     <p class="mono muted small">${esc(f.rule_id)} · ${esc(f.cwe || "—")} · ${esc(f.file)}:${f.line || ""} ${esc(f.function || "")}</p>
     ${cvss.score ? `<div class="cvss"><div class="cvss-score ${esc(f.severity)}">${cvss.score.toFixed(1)}</div><div><div class="label">CVSS 3.1</div><code>${esc(cvss.vector || "")}</code></div></div>` : ""}
+    ${fr.epss ? `<div class="label">EPSS 野外利用概率</div><div class="cvss"><div class="cvss-score">${(fr.epss.score * 100).toFixed(1)}%</div><div><div class="label">分位 ${(fr.epss.percentile * 100).toFixed(1)}%</div><code class="muted small">${esc(fr.epss.source)}</code></div></div>` : ""}
     ${pathSteps(fr.path)}
     ${codeBlock(fr.code)}
     ${fr.patch ? `<div class="label">修复示例</div><pre class="code diff">${esc(fr.patch)}</pre>` : ""}
     <div class="label">修复建议</div><p class="muted">${esc(f.remediation || "—")}</p>
     ${f.evidence ? `<div class="label">证据</div><div class="evidence">${esc(f.evidence)}</div>` : ""}
+    ${(f.reproduction || []).length ? `<div class="label">复现过程</div><ol>${f.reproduction.map((s) => `<li>${esc(s)}</li>`).join("")}</ol>` : ""}
+    ${f.poc && f.poc.script ? `<div class="label">复现 PoC（${esc(f.poc.engine)}）</div><pre class="code">${esc(f.poc.script)}</pre>` : ""}
+    ${f.poc && f.poc.target ? `<div class="label">验证</div><p class="muted">目标 ${esc(f.poc.target)} · 状态 ${esc(f.poc.status)}${f.poc.verified ? " · 已验证" : ""}</p>` : ""}
+    ${f.poc && f.poc.output ? `<div class="label">验证输出</div><pre class="code">${esc(f.poc.output)}</pre>` : ""}
+    ${f.poc && f.poc.screenshot ? `<div class="label">复现截图</div><code class="mono small">${esc(f.poc.screenshot)}</code>` : ""}
+    ${f.poc && f.poc.pcap ? `<div class="label">验证抓包（pcap）</div><pre class="code">${esc(f.poc.pcap)}</pre>` : ""}
+    ${f.poc && (f.poc.suricata || []).length ? `<div class="label">Suricata 检测规则</div><pre class="code">${esc(f.poc.suricata.join("\n"))}</pre>` : ""}
     ${f.advisory ? `<div class="label">模型复核（不改变裁决）</div><p class="muted">${esc(f.advisory.verdict)} / ${esc(f.advisory.priority)}：${esc(f.advisory.rationale)}</p>` : ""}
   `;
   document.getElementById("drawer").classList.add("open");
@@ -1556,6 +1753,10 @@ async function refresh() {
     }
     if (state.route.name === "kb" && can("kb:read")) {
       state.kb = await api("/api/kb/cards") || [];
+    }
+    if (state.route.name === "caps") {
+      const caps = await api("/api/capabilities");
+      state.caps = caps || { capabilities: [], providers: {} };
     }
     if (state.route.name === "evolution") state.evolution = await api("/api/evolution");
     if (state.route.name === "users" && can("user:read")) {

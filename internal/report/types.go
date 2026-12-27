@@ -32,6 +32,7 @@ type TopFix struct {
 type FindingReport struct {
 	Finding  model.Finding `json:"finding"`
 	CVSS     CVSS          `json:"cvss"`
+	EPSS     EPSS          `json:"epss"`
 	Code     []CodeLine    `json:"code,omitempty"`
 	Path     []TaintStep   `json:"path,omitempty"`
 	Patch    string        `json:"patch,omitempty"`
@@ -41,6 +42,14 @@ type CVSS struct {
 	Score  float64 `json:"score"`
 	Vector string  `json:"vector"`
 	Level  string  `json:"level"`
+}
+
+// EPSS 是漏洞被野外利用概率的估计。Score 为 0..1 的概率，Percentile 为该值在
+// 全体评分漏洞中的分位（0..1）。Source 区分离线确定性估计与官方 FIRST.org 数据。
+type EPSS struct {
+	Score      float64 `json:"score"`
+	Percentile float64 `json:"percentile"`
+	Source     string  `json:"source"`
 }
 
 type CodeLine struct {

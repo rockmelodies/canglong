@@ -24,6 +24,13 @@ type Options struct {
 	ChangedOnly     bool     `json:"changed_only,omitempty"`
 	Languages       []string `json:"languages,omitempty"`
 	TacticalCards   []TacticalCard `json:"tactical_cards,omitempty"`
+	// VerificationEngine 选择漏洞复现引擎：auto / pocsuite3 / nuclei / none。
+	// VerifyTarget 是可选的运行中目标 URL，用于实际验证与截图。
+	VerificationEngine string `json:"verification_engine,omitempty"`
+	VerifyTarget       string `json:"verify_target,omitempty"`
+	// Capabilities 是全链路能力域选择（web-blackbox / whitebox / rev / pwn /
+	// social / agent-vuln）。空表示使用当前默认能力集。
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Engagement 是一次面向目标代码的审计任务。
@@ -127,8 +134,25 @@ type Finding struct {
 	ExternalEntry bool    `json:"external_entry,omitempty"`
 	SourceKind  string    `json:"source_kind,omitempty"`
 	Trace       []string  `json:"trace,omitempty"`
+	PoC         *PoC      `json:"poc,omitempty"`
+	Reproduction []string `json:"reproduction,omitempty"`
 	GoalID      string    `json:"goal_id,omitempty"`
 	Advisory    *Advisory `json:"advisory,omitempty"`
+}
+
+// PoC 是确定性生成的复现脚本与验证结果。它只编码复现证据，不自动执行利用；
+// 实际验证需要执行放行，并且只作用于操作者授权的目标。
+type PoC struct {
+	Engine      string   `json:"engine"`                // pocsuite3 / nuclei
+	Script      string   `json:"script"`                // 生成的脚本内容
+	Target      string   `json:"target,omitempty"`      // 验证目标 URL
+	Status      string   `json:"status"`                // generated / verified / failed / skipped
+	Verified    bool     `json:"verified"`
+	Output      string   `json:"output,omitempty"`      // 验证输出（截断）
+	Screenshot  string   `json:"screenshot,omitempty"`  // 截图文件名或引用
+	Pcap        string   `json:"pcap,omitempty"`        // 验证抓包命令与预期流量
+	Suricata    []string `json:"suricata,omitempty"`    // 确定性生成的 Suricata 检测规则
+	GeneratedAt string   `json:"generated_at,omitempty"`
 }
 
 // TacticalCard is a matched knowledge-base card. It guides the audit and is

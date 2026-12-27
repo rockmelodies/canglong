@@ -14,9 +14,11 @@ go run ./cmd/cl audit --path testdata/vulnapp
 go run ./cmd/cl serve
 ```
 
-控制台默认监听 `http://127.0.0.1:8787`。界面沿用中后台的左侧导航、顶栏和标签栏，深色主题用于审计作战视图。
+控制台默认监听 `http://127.0.0.1:8787`。界面沿用中后台的左侧导航、顶栏和标签栏，深色主题用于审计作战视图。页面说明和截图见 [docs/console.md](docs/console.md)。
 
-样例在 `testdata/vulnapp`。里面同时放了动态 SQL、常量预编译查询、不可达 SQL、命令执行、路径、出站请求、重定向、弱哈希、`math/rand`、关闭 TLS 校验、过宽权限和硬编码密钥，用来看验证器如何确认、降级和驳回。
+![总览](docs/images/dashboard.png)
+
+样例在 `testdata/vulnapp`。里面同时放了动态 SQL、常量预编译查询、不可达 SQL、命令执行、路径、出站请求、重定向、弱哈希、`math/rand`、关闭 TLS 校验、过宽权限和硬编码密钥，用来看验证器如何确认、降级和驳回。C/C++ 与内核目标走原生结构扫描，不依赖 Go 语法树。
 
 常用参数：
 
@@ -84,7 +86,7 @@ GET              /api/bus/workers
 「新建审计」升级为 3 步向导：
 
 1. **目标来源**：本地目录、Git 仓库（https/ssh、分支/Tag/Commit、可选基线 Diff、Token/SSH 私钥）、源码包上传（`.zip` / `.tar` / `.tar.gz` / `.tgz`）。
-2. **范围与维度**：预检语言、构建文件、框架；交互式目录树勾选；漏洞大类 / CWE / 战术卡包；自定义 glob 忽略规则。非 Go 或空目录会在预检阶段明确阻断。
+2. **范围与维度**：预检语言、构建文件、框架；交互式目录树勾选；漏洞大类 / CWE / 战术卡包；自定义 glob 忽略规则。Go、C/C++、Android / iOS，以及 Java / Python / PHP / JS 都可直接审计。空目录会在预检阶段明确阻断。
 3. **模式与资源**：快速初筛（Tier 0）、深度代码审计（多轮 + 知识库）、混合深度挖掘（绑定 MCP / Hermes 节点）；预算、轮次、模型供应商、MCP 节点。
 
 安全边界：
@@ -111,8 +113,12 @@ GET              /api/workspaces/{id}/events   # SSE 进度
 ## 降噪、多语言与知识库（M3）
 
 - **Go 引擎降噪**：包级/函数内常量折叠；`strconv.Itoa` / `FormatInt` / `FormatUint` / `FormatFloat` / `FormatBool` 视为安全整型转换；纯常量或全部数值转换的汇点直接驳回。确认级污点若没有 HTTP / RPC / CLI / Env 入口，严重度最高降为中危。
-- **推导源类型**：事实层记录污点来源（http、cli、env、file），跨函数返回值与参数继续传播；验证器把来源写入裁决，前端可见。
-- **Semgrep 多语言 Tier 0**：自动检测本机 `semgrep`，使用内嵌的 Java / Python / PHP / JS / 通用规则。非 Go 目标走 Semgrep-only 流程；Go + 其他语言混合项目会追加 Semgrep 外部假设。Semgrep 结果永远只是待复核，不升级为确认。
+- **推导源类型**：事实层记录污点来源（http、cli、env、file、rpc、message），本包与本模块跨包的返回值与参数继续传播；验证器把来源写入裁决，前端可见。
+- **Go 规则扩展**：XSS、缺失鉴权、gob/YAML 反序列化、Cookie 属性、CORS `*`、日志凭据泄露。启发式结果最多待复核。
+- **C/C++ 与操作系统内核**：原生扫描用户态无界拷贝、命令执行和格式化字符串，以及 Linux `copy_from_user` / ioctl、Windows `METHOD_NEITHER`、XNU/BSD `copyin`、释放后使用和双重释放。验证器会重读源码行；高信号结构模式可以确认，其余保留为待复核。
+- **Android / iOS**：原生扫描 `AndroidManifest.xml`、`Info.plist`、entitlements，以及 Java / Kotlin / Swift / Objective-C 中的导出组件、备份与调试开关、明文传输、WebView 桥接、世界可读写存储、Keychain 属性和 ATS 任意加载。不依赖 semgrep。
+- **Java / Python / PHP / JS**：原生扫描命令执行、动态 SQL、pickle / yaml.load / unserialize / ObjectInputStream、eval 与 PHP 动态包含。高信号结构模式可以确认，拼接类问题保留为待复核。
+- **Semgrep 多语言 Tier 0**：自动检测本机 `semgrep`，使用内嵌的 Java / Kotlin / Python / PHP / JS / C / Swift / 通用规则。Semgrep 结果永远只是待复核，不升级为确认。
 - **模型语义反证**：待复核假设可交给 `fast` 模型复证；模型只能把假设标记为 `refuted` 并给出原因，不能升级为确认。输入包含规则、CWE、证据、补充上下文和裁决轨迹。
 - **战术卡知识库**：`internal/kb` 加载内嵌 YAML 与 `data/kb/*.yaml`，字段包括适用语言/框架、漏洞域、CWE、指纹、攻击模式、`falsify_checks`、`oracle_criteria` 和修复方向。创建审计时按工作区语言/框架和所选漏洞域/CWE 自动匹配，最多注入 12 张，写入任务结果和报告。
 - **审批门拆分**：高影响发现生成 `结论签收`（signoff）；混合模式绑定 MCP 节点时额外生成 `执行放行`（execution）。审批详情包含任务、位置、代码/证据上下文和动作预览。人工驳回会把该规则沉淀为进化库反模式。
@@ -126,11 +132,13 @@ DELETE   /api/kb/cards/{id}
 GET      /api/kb/match?languages=&frameworks=&domains=&cwes=
 ```
 
-权限：`kb:read`（全部登录角色）、`kb:write`（管理员）。Semgrep 未安装时，非 Go 工作区在预检阶段明确阻断。
+权限：`kb:read`（全部登录角色）、`kb:write`（管理员）。Java / Python / PHP / JS 现在走原生扫描，不再依赖 semgrep 才能开始审计。
 
 ## 报告中心与多格式导出（M4）
 
-- **结构化报告**：`internal/report` 用 `Build(res)` 从任务快照生成统一报告结构，包括安全评分（0–100，越低越差）、等级（A–E）、风险分布、优先修复 Top5、逐条发现的 CVSS 3.1、源码上下文（命中行 ±5 行）、污点路径与修复补丁建议。
+- **结构化报告**：`internal/report` 用 `Build(res)` 从任务快照生成统一报告结构，包括安全评分（0–100，越低越差）、等级（A–E）、风险分布、优先修复 Top5、逐条发现的 CVSS 3.1 与 EPSS 估计、源码上下文（命中行 ±5 行）、污点路径与修复补丁建议。
+- **EPSS 估计**：`internal/report` 为每条发现给出现场利用概率（0–1）与分位，基础概率按严重度、按 CWE 常见野外利用程度做乘性调整，`Source` 标记为 `canglong-estimate` 以区别于官方 FIRST.org 数据。
+- **复现与检测材料**：`internal/poc` 从确认发现确定性生成复现步骤、pocsuite3 / nuclei 复现脚本、验证抓包（pcap）方案与 Suricata 检测规则，随任务快照写入 `Finding.PoC` / `Finding.Reproduction`，并渲染进 HTML / Markdown / JSON 与发现抽屉。只生成证据，不执行利用；引擎选择（auto / pocsuite3 / nuclei / none）与验证目标来自任务选项，auto 依据本机可用工具决定。
 - **安全评分**：按 `严重×25 + 高危×12 + 中危×5 + 低危×1` 累加确认与待复核发现，封顶 100 后取 `100 - 总分`。任务列表与报告中心直接展示评分和等级。
 - **源码上下文**：读取目标目录下相对路径时用 `filepath.Rel` 做路径穿越防护，越界路径直接返回空上下文。
 - **多格式导出**：HTML（`html/template` 内嵌模板，自动转义）、SARIF 2.1.0、JSON、Markdown、PDF（本机 Edge / Chrome 无头打印，可用 `CANGLONG_CHROME` 覆盖二进制路径）。
@@ -150,7 +158,7 @@ GET   /api/engagements/{id}/report/export?format=    # html|json|sarif|md|pdf
 - **设计系统**：统一令牌层（间距/圆角/字体/缓动）、焦点环、滚动条、幽灵按钮悬停态，深浅主题共用同一套色阶变量。
 - **总览图表**：严重度分布横条图 + 裁决构成环形图，纯内嵌 SVG，零外部依赖；严重度沿用状态色，标签与数值直接标注，不依赖颜色单独传达。
 - **SSE 事件时间线**：`GET /api/engagements/{id}/events` 用 `text/event-stream` 推送运行中任务的事件与状态，前端实时追加到时间线并在终态自动关闭；运行中不再轮询整页。
-- **发现抽屉**：`GET /api/engagements/{id}/findings/{findingID}` 返回单条发现的结构化报告（CVSS、污点路径、源码上下文、补丁建议、模型复核），点「详情」滑出侧边抽屉，与导出报告同源。
+- **发现抽屉**：`GET /api/engagements/{id}/findings/{findingID}` 返回单条发现的结构化报告（CVSS、EPSS、污点路径、源码上下文、补丁建议、复现过程、复现 PoC、验证抓包、Suricata 规则、模型复核），点「详情」滑出侧边抽屉，与导出报告同源。
 - **进化流水线**：阶段计数管线（原始轨迹→草稿→靶场→待审阅→已合入→已硬化→已淘汰）+ 候选统计。
 - **响应式**：≤800px 侧栏改为抽屉式（汉堡切换 `nav-open`），表格横向滚动，图表单列堆叠。
 
@@ -161,13 +169,41 @@ GET   /api/engagements/{id}/events            # SSE 事件时间线
 GET   /api/engagements/{id}/findings/{fid}    # 单条发现的结构化报告
 ```
 
+## 全链路能力分类（能力矩阵）
+
+面向「单点突破到全链路攻防」的赛题形态，把每个攻防方向抽象成统一总线上的能力域：
+
+- **能力目录**：`internal/cap` 定义 `whitebox`（白盒）、`web-blackbox`（Web 黑盒）、`rev`（二进制逆向）、`pwn`（PWN）、`social`（仿真社工）、`agent-vuln`（Agent 产品漏洞）。worker 用 `cap:<id>` 标签宣告自己提供某能力，`cap.Availability` 一解析出「能力 → 提供者」矩阵。
+- **Web 黑盒 worker**：`internal/bus/blackbox` 包装本机 nuclei，暴露 `probe.nuclei` / `probe.tech`，只对操作者授权的 http(s) 目标做模板探测，结果作为待复核外部假设。
+- **二进制逆向事实层**：`internal/binfact` 用 `debug/elf` / `debug/pe` 静态解析保护位（NX/PIE/RELRO/Canary/Fortify）、导入、符号、危险函数与关注字符串，纯确定性、不执行目标；`internal/bus/reverser` 暴露 `bin.facts` / `bin.checksec`。
+- **PWN 利用规划**：`internal/pwn` 依据保护位确定性选择策略（NX 关闭→`ret2shellcode`；NX 开且无 canary→`ret2libc`；NX 与 canary 都开→`rop-with-canary-leak`）并生成 pwntools 模板；`internal/bus/pwn` 暴露 `pwn.plan`。它只做规划，不执行利用，真实运行必须经执行放行后在受控沙箱进行。
+- **Agent 产品漏洞检测**：`internal/agentvuln` 用规则引擎对系统提示与工具定义做确定性审计，覆盖 Prompt 注入（含中英文越狱 / 提示窃取 / 角色越权）、工具滥用、MCP 越权；`internal/bus/agentvuln` 暴露 `agent.audit`。
+- **执行门槛**：`execution 放行` 与 `campaign:run` 权限继续作为 PWN/社工等执行类能力的闸门，黑盒探测也走 `campaign:run`。
+- 审计创建新增 `capabilities` 字段（`Options.Capabilities`），向导第三步可选能力方向并持久化。
+
+新增 API 与目录：
+
+```text
+GET   /api/capabilities              # 能力目录 + 提供者矩阵
+POST  /api/capabilities/{id}/probe   # 运行能力探测（web-blackbox / rev / pwn / agent-vuln）
+
+internal/cap             能力分类与 worker 提供者矩阵
+internal/bus/blackbox    Web 黑盒探测 worker（nuclei）
+internal/binfact         二进制逆向事实层（ELF/PE）
+internal/bus/reverser    逆向事实层 worker
+internal/pwn             PWN 利用规划 + pwntools 模板
+internal/bus/pwn         PWN 规划 worker
+internal/agentvuln       Agent 产品漏洞检测规则
+internal/bus/agentvuln   Agent 漏洞检测 worker
+```
+
 ## 架构
 
+![架构](docs/images/architecture.png)
 
-
-1. **事实层**不依赖模型。标准库解析器提取调用、赋值、return、导入和结构标记，包内做污点不动点，并沿同包普通函数与方法传递参数和返回值污点。清理函数（数值解析、`filepath.Base`、HTML 转义等）会被记录，但只有覆盖对应汇点类别时才构成安全证明。
-2. **汇点面**是覆盖账本的计数单位。每个可能接收动态数据的调用点按安全域和类别记账：`sql`、`orm`、`command`、`template`、`file`、`archive`、`http-client`、`redirect`、`server`、`hash`、`cipher`、`random`、`tls`、`secret`、`perm`、`module`。
-3. **规划器**只决定要扫哪些域：注入、路径、网络、密码学、凭据、暴露面、供应链。目标有 `open / met / exhausted` 生命周期。
+1. **事实层**不依赖模型。标准库解析器提取调用、赋值、return、导入和结构标记，包内做污点不动点，并沿本包与本模块跨包函数传递参数和返回值污点。清理函数（数值解析、`filepath.Base`、HTML 转义等）会被记录，但只有覆盖对应汇点类别时才构成安全证明。C/C++ 走独立的原生扫描，不假装成 Go 语法树。
+2. **汇点面**是覆盖账本的计数单位。每个可能接收动态数据的调用点按安全域和类别记账：`sql`、`orm`、`command`、`template`、`xss`、`deserialization`、`file`、`archive`、`http-client`、`redirect`、`server`、`cors`、`hash`、`cipher`、`random`、`tls`、`secret`、`log-leak`、`perm`、`auth`、`cookie`、`module`，以及内核的 `copy-user`、`alloc`、`ioctl`、`lifetime`。
+3. **规划器**只决定要扫哪些域：注入、路径、网络、密码学、凭据、暴露面、供应链，以及用户态 C 与操作系统内核。目标有 `open / met / exhausted` 生命周期。
 4. **执行器**每个域一个 goroutine，只产出假设。第一轮只跑高信号规则；后续轮次展开 ORM 原始查询、模板注入等启发式规则。
 5. **假设账本**按 `规则 + 文件 + 行 + 汇点 + 函数 + 参数索引` 去重，记录来源、轮次和最终状态。某一轮没有新假设时提前收口。
 6. **验证器**重放同一处调用。常量参数驳回；参数经过覆盖该规则的清理函数时驳回；污点且可达则确认；有动态参数但证明不了来源、或函数不可达，则降为待复核。启发式规则最多只能得到待复核。
@@ -199,7 +235,7 @@ GET   /api/engagements/{id}/findings/{fid}    # 单条发现的结构化报告
 
 苍龙不生成载荷，不执行利用、命令、凭证提取或横向移动。这些动作在策略层直接拒绝。
 
-当前事实层针对 Go。把目录指到其他语言时，不会编造发现。启发式规则（ORM、模板）只产生待复核假设，不能单独升级为确认。
+Go 目标走语法树、污点和可达性验证。C/C++、内核、Android / iOS，以及 Java / Python / PHP / JS 目标走原生结构扫描，验证器重读源码行。semgrep 仍可作为补充，但其结果只保留为待复核。启发式规则（ORM、模板、ioctl 权限缺口、释放后使用、WebView 桥接、动态 SQL 拼接）不能单独升级为确认。
 
 覆盖账本只证明“这一轮检查了哪些汇点面”。它不等价于功能测试或运行时验证；缺口需要人工补测或换用更专门的工具。
 
@@ -223,7 +259,7 @@ internal/mcp           MCP JSON-RPC、stdio/SSH/SSE/HTTP 传输、发现与白�
 internal/workspace     本地/Git/上传工作区、预检、安全解压、SSE 进度
 internal/kb            结构化战术卡加载、匹配与持久化
 internal/semgrep       Semgrep CLI 驱动与内嵌多语言规则
-internal/facts         程序事实、跨函数污点、清理函数、govulncheck、gosec
+internal/facts         程序事实、跨函数污点、C/内核扫描、清理函数、govulncheck、gosec
 internal/rules         分轮假设生成
 internal/verify        确定性裁决
 internal/coverage      汇点面与假设的覆盖账本
@@ -234,6 +270,6 @@ internal/evolution     脱敏、靶场门禁、人工合入和检查器硬化
 internal/report        证据报告
 internal/api           HTTP
 internal/web           控制台
-docs                   与 ARTEX 的对应关系和边界说明
+docs                   控制台截图、与 ARTEX 的对应关系和边界说明
 testdata/vulnapp       可复现样例
 ```

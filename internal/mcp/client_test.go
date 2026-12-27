@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func fakeRPCServer(t *testing.T, sse bool) *httptest.Server {
@@ -59,7 +60,7 @@ func TestHTTPTransportSession(t *testing.T) {
 		t.Run(fmt.Sprintf("sse=%v", sse), func(t *testing.T) {
 			server := fakeRPCServer(t, sse)
 			defer server.Close()
-			transport, err := NewHTTPTransport(server.URL, "tok", true, 5, sse)
+			transport, err := NewHTTPTransport(server.URL, "tok", true, 5*time.Second, sse)
 			if err != nil {
 				t.Fatal(err)
 			}

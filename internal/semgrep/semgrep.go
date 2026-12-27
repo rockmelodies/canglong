@@ -80,7 +80,7 @@ func Run(ctx context.Context, root string, paths, ignore []string) ([]facts.Exte
 	}
 	hits, parseErr := parseResults(out.Bytes(), root)
 	if runErr != nil && len(hits) == 0 {
-		return nil, "semgrep 执行失败: " + truncate(out.String(), 300), nil
+		return nil, "semgrep 执行失败", nil
 	}
 	if parseErr != nil {
 		return hits, "semgrep 输出解析不完整", nil
@@ -208,5 +208,5 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (b *cappedBuffer) Bytes() []byte { return b.buf.Bytes() }
+func (b *cappedBuffer) Bytes() []byte  { return b.buf.Bytes() }
 func (b *cappedBuffer) String() string { return b.buf.String() }

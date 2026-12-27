@@ -3,6 +3,7 @@ package semgrep
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,6 +23,19 @@ func TestParseResults(t *testing.T) {
 	}
 	if hits[0].File != "app.py" || hits[0].Line != 7 || hits[0].CWE != "CWE-78" || hits[0].Severity != "high" {
 		t.Fatalf("hit=%+v", hits[0])
+	}
+}
+
+func TestDefaultRulesCoverSQLInjection(t *testing.T) {
+	raw, err := ruleFiles.ReadFile("rules/default.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, id := range []string{"canglong.java.sql-concat", "canglong.python.sql-concat", "canglong.php.sql-concat", "canglong.js.sql-concat", "CWE-89"} {
+		if !strings.Contains(text, id) {
+			t.Fatalf("默认规则缺少 %s", id)
+		}
 	}
 }
 

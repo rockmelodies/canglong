@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"github.com/canglong/canglong/internal/facts"
 	"github.com/canglong/canglong/internal/memory"
 	"github.com/canglong/canglong/internal/model"
+	"github.com/canglong/canglong/internal/poc"
 	"github.com/canglong/canglong/internal/reason"
 	"github.com/canglong/canglong/internal/redteam"
 	"github.com/canglong/canglong/internal/report"
@@ -54,6 +57,11 @@ type Request struct {
 	Languages       []string
 	Cards           []model.TacticalCard
 	Reasoner        reason.Reasoner
+	// VerificationEngine / VerifyTarget 控制复现引擎与验证目标。
+	// Capabilities 是全链路能力域选择。
+	VerificationEngine string
+	VerifyTarget       string
+	Capabilities       []string
 }
 
 type UpdateFunc func(*model.Result)
@@ -96,24 +104,27 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 			CreatedAt: model.Now(),
 			UpdatedAt: model.Now(),
 			Options: model.Options{
-				BudgetSeconds:   int(budget.Seconds()),
-				MaxRounds:       maxRounds,
-				IncludeTests:    req.IncludeTests,
-				EnableGosec:     req.EnableGosec,
-				EnableVulncheck: req.EnableVulncheck,
-				EnableTriage:    req.EnableTriage,
-				Mode:            req.Mode,
-				WorkspaceID:     req.WorkspaceID,
-				Paths:           req.Paths,
-				Ignore:          req.Ignore,
-				Domains:         req.Domains,
-				CWEs:            req.CWEs,
-				TacticalPacks:   req.TacticalPacks,
-				MCPServerIDs:    req.MCPServerIDs,
-				LLMProviderID:   req.LLMProviderID,
-				ChangedOnly:     req.ChangedOnly,
-				Languages:       req.Languages,
-				TacticalCards:   req.Cards,
+				BudgetSeconds:      int(budget.Seconds()),
+				MaxRounds:          maxRounds,
+				IncludeTests:       req.IncludeTests,
+				EnableGosec:        req.EnableGosec,
+				EnableVulncheck:    req.EnableVulncheck,
+				EnableTriage:       req.EnableTriage,
+				Mode:               req.Mode,
+				WorkspaceID:        req.WorkspaceID,
+				Paths:              req.Paths,
+				Ignore:             req.Ignore,
+				Domains:            req.Domains,
+				CWEs:               req.CWEs,
+				TacticalPacks:      req.TacticalPacks,
+				MCPServerIDs:       req.MCPServerIDs,
+				LLMProviderID:      req.LLMProviderID,
+				ChangedOnly:        req.ChangedOnly,
+				Languages:          req.Languages,
+				TacticalCards:      req.Cards,
+				VerificationEngine: req.VerificationEngine,
+				VerifyTarget:       req.VerifyTarget,
+				Capabilities:       req.Capabilities,
 			},
 		},
 	}
@@ -137,23 +148,70 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 		return fail(res, err, onUpdate), err
 	}
 	res.Summary = summarize(prog)
-	if res.Summary.Files == 0 {
-		profile, sniffErr := facts.Sniff(req.Target)
-		if sniffErr != nil {
-			return fail(res, sniffErr, onUpdate), sniffErr
+	profile, sniffErr := facts.Sniff(req.Target)
+	if sniffErr != nil {
+		return fail(res, sniffErr, onUpdate), sniffErr
+	}
+	var nativeHits []facts.NativeHit
+	if profile.HasNative() {
+		rep, nerr := facts.ScanNative(ctx, req.Target, facts.Options{Paths: req.Paths, Ignore: req.Ignore})
+		if nerr != nil {
+			return fail(res, nerr, onUpdate), nerr
+		}
+		if rep != nil {
+			nativeHits = rep.Hits
+			res.Summary.Files += rep.Files
+			res.Summary.Notes = append(res.Summary.Notes, rep.Notes...)
+			if len(rep.OS) > 0 {
+				res.Summary.Notes = append(res.Summary.Notes, "系统/内核目标: "+strings.Join(rep.OS, "、"))
+			}
+			addEvent(res, "extractor", "extract", "native", fmt.Sprintf("C/C++ 文件 %d，系统扫描假设 %d", rep.Files, len(rep.Hits)))
+		}
+	}
+	if profile.HasMobile() {
+		rep, nerr := facts.ScanMobile(ctx, req.Target, facts.Options{Paths: req.Paths, Ignore: req.Ignore})
+		if nerr != nil {
+			return fail(res, nerr, onUpdate), nerr
+		}
+		if rep != nil {
+			nativeHits = append(nativeHits, rep.Hits...)
+			res.Summary.Files += rep.Files
+			res.Summary.Notes = append(res.Summary.Notes, rep.Notes...)
+			if len(rep.OS) > 0 {
+				res.Summary.Notes = append(res.Summary.Notes, "移动端目标: "+strings.Join(rep.OS, "、"))
+			}
+			addEvent(res, "extractor", "extract", "mobile", fmt.Sprintf("移动端文件 %d，扫描假设 %d", rep.Files, len(rep.Hits)))
+		}
+	}
+	if profile.HasScript() {
+		rep, nerr := facts.ScanScript(ctx, req.Target, facts.Options{Paths: req.Paths, Ignore: req.Ignore})
+		if nerr != nil {
+			return fail(res, nerr, onUpdate), nerr
+		}
+		if rep != nil {
+			nativeHits = append(nativeHits, rep.Hits...)
+			res.Summary.Files += rep.Files
+			res.Summary.Notes = append(res.Summary.Notes, rep.Notes...)
+			addEvent(res, "extractor", "extract", "script", fmt.Sprintf("脚本源码 %d 个，扫描假设 %d", rep.Files, len(rep.Hits)))
+		}
+	}
+	if len(prog.Files) == 0 {
+		if profile.HasNative() || profile.HasMobile() || profile.HasScript() {
+			return runNativeOnly(ctx, req, res, profile, nativeHits, maxRounds, started, onUpdate)
 		}
 		if !profile.Has("go") {
-			if semgrep.Available() {
-				hits, note, serr := semgrep.Run(ctx, req.Target, req.Paths, req.Ignore)
-				if serr != nil {
-					return fail(res, serr, onUpdate), serr
-				}
-				if len(hits) == 0 && note != "" && !strings.Contains(note, "未发现匹配项") {
-					return unsupported(res, note, onUpdate)
-				}
-				return runSemgrepOnly(ctx, req, res, profile, hits, note, maxRounds, started, onUpdate)
+			if req.DisableExternal || !semgrep.Available() {
+				return unsupported(res, profile.Advice(), onUpdate)
 			}
-			return unsupported(res, profile.Advice(), onUpdate)
+			hits, note, serr := semgrep.Run(ctx, req.Target, req.Paths, req.Ignore)
+			if serr != nil || semgrepUnavailable(note) {
+				msg := profile.Advice()
+				if note != "" {
+					msg += " " + note
+				}
+				return unsupported(res, msg, onUpdate)
+			}
+			return runSemgrepOnly(ctx, req, res, profile, hits, note, maxRounds, started, onUpdate)
 		}
 		return fail(res, fmt.Errorf("%s", profile.Advice()), onUpdate), fmt.Errorf("%s", profile.Advice())
 	}
@@ -173,6 +231,12 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 				addEvent(res, "supply", "external", "tool", note)
 			} else if len(hits) == 0 {
 				addEvent(res, "supply", "external", "tool", "govulncheck 未声明可达的已知漏洞")
+			}
+			more, extra, _ := facts.NonGoVulncheck(ctx, prog.Root)
+			external = append(external, more...)
+			if extra != "" {
+				res.Summary.Notes = append(res.Summary.Notes, extra)
+				addEvent(res, "supply", "external", "tool", extra)
 			}
 		}
 		if req.EnableGosec {
@@ -205,6 +269,7 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 	if hasExternalSource(external, "semgrep") && !hasDomain(goals, "semgrep") {
 		goals = append(goals, model.Goal{ID: "goal_semgrep", Domain: "semgrep", Title: "多语言外部假设", Brief: "Semgrep 规则命中，只作为待复核假设", Status: "open"})
 	}
+	goals = appendNativeGoals(goals, nativeHits)
 	res.Goals = goals
 	addEvent(res, "planner", "plan", "stage.end", fmt.Sprintf("下发 %d 个领域目标，最多 %d 轮编排", len(goals), maxRounds))
 	publish(res, onUpdate)
@@ -243,6 +308,9 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 		}
 		seeds = append(seeds, fromExternal(hit, goalID))
 	}
+	for _, hit := range nativeHits {
+		seeds = append(seeds, fromNative(hit, nativeGoalID(goals, hit.Domain)))
+	}
 
 	res.Engagement.Stage = "detect"
 	orchestrate(ctx, prog, res, dag, seeds, maxRounds, req.Reasoner, onUpdate)
@@ -277,6 +345,72 @@ func Run(parent context.Context, req Request, onUpdate UpdateFunc) (*model.Resul
 	}
 	res.Memory = dag.Graph()
 
+	if req.EnableTriage && ctx.Err() == nil {
+		reviewFindings(ctx, req.Reasoner, res)
+	}
+	if req.Reasoner != nil && ctx.Err() == nil {
+		annotate(ctx, req.Reasoner, res)
+	}
+	return complete(res, started, onUpdate), nil
+}
+
+func runNativeOnly(ctx context.Context, req Request, res *model.Result, profile facts.Profile, hits []facts.NativeHit, maxRounds int, started time.Time, onUpdate UpdateFunc) (*model.Result, error) {
+	res.Summary.Files = profile.CFiles + profile.MobileFiles + profile.JavaFiles + profile.PyFiles + profile.PHPFiles + profile.JSFiles + profile.KotlinFiles
+	if res.Summary.Files == 0 {
+		res.Summary.Files = 1
+	}
+	res.Summary.Notes = append(res.Summary.Notes, "C/C++、内核、Android / iOS 与 Java / Python / PHP / JS 目标使用原生结构扫描。高信号模式经重读源码后可以确认，其余保留为待复核。")
+	if len(profile.NativeOS) > 0 {
+		res.Summary.Notes = append(res.Summary.Notes, "系统/内核/移动端目标: "+strings.Join(profile.NativeOS, "、"))
+	}
+	res.Goals = appendNativeGoals(nil, hits)
+	if len(res.Goals) == 0 {
+		if profile.HasMobile() {
+			res.Goals = []model.Goal{{ID: "goal_mobile", Domain: "mobile", Title: "Android / iOS", Brief: "移动端组件导出、明文传输、备份与本地存储", Status: "open"}}
+		} else if profile.HasScript() {
+			res.Goals = []model.Goal{{ID: "goal_script", Domain: "script", Title: "多语言源码", Brief: "Java、Python、PHP 与 JS/TS 的命令执行、注入与反序列化", Status: "open"}}
+		} else {
+			res.Goals = []model.Goal{{ID: "goal_kernel", Domain: "kernel", Title: "系统与内核", Brief: "用户态 C 与操作系统内核的危险模式", Status: "open"}}
+		}
+	}
+	addEvent(res, "extractor", "extract", "stage.end", fmt.Sprintf("原生源码 %d 个，扫描假设 %d", res.Summary.Files, len(hits)))
+	publish(res, onUpdate)
+
+	root := req.Target
+	if info, err := os.Stat(req.Target); err == nil && !info.IsDir() {
+		root = filepath.Dir(req.Target)
+	}
+	prog := &facts.Program{Root: root}
+
+	dag := memory.New()
+	factID := "fact_program"
+	dag.Add(model.Node{ID: factID, Kind: "fact", Title: fmt.Sprintf("C/C++ 源码 %d 个，系统扫描假设 %d", profile.CFiles, len(hits)), Status: "confirmed"})
+	for _, g := range res.Goals {
+		dag.Add(model.Node{ID: g.ID, Kind: "goal", GoalID: g.ID, Title: g.Title, Status: "open", Ref: g.Domain})
+		dag.Link(factID, g.ID, "scopes")
+	}
+	seeds := make([]model.Hypothesis, 0, len(hits))
+	for _, hit := range hits {
+		seeds = append(seeds, fromNative(hit, nativeGoalID(res.Goals, hit.Domain)))
+	}
+	addEvent(res, "planner", "plan", "stage.end", fmt.Sprintf("下发 %d 个系统/内核目标", len(res.Goals)))
+	res.Engagement.Stage = "detect"
+	orchestrate(ctx, prog, res, dag, seeds, maxRounds, req.Reasoner, onUpdate)
+	res.Engagement.Stage = "verify"
+	addEvent(res, "arbiter", "verify", "stage.end", fmt.Sprintf("确认 %d，待复核 %d，驳回 %d", countStatus(res.Verdicts, "confirmed"), countStatus(res.Verdicts, "likely"), countStatus(res.Verdicts, "rejected")))
+	for _, c := range res.Coverage {
+		title := "覆盖完整"
+		if !c.Complete {
+			title = "仍有缺口"
+		}
+		dag.Add(model.Node{ID: "cov_" + c.GoalID, Kind: "coverage", GoalID: c.GoalID, Title: fmt.Sprintf("%s · 假设 %d · %s", c.Domain, c.Hypotheses, title), Status: title, Ref: strings.Join(c.Gaps, "；")})
+		dag.Link(c.GoalID, "cov_"+c.GoalID, "covered_by")
+	}
+	res.Engagement.Stage = "campaign"
+	camp, approvals := redteam.BuildWithOptions(res.Findings, len(req.MCPServerIDs) > 0)
+	res.Campaign = camp
+	res.Approvals = approvals
+	res.Memory = dag.Graph()
 	if req.EnableTriage && ctx.Err() == nil {
 		reviewFindings(ctx, req.Reasoner, res)
 	}
@@ -583,12 +717,12 @@ func compact(in []string, n int) []string {
 
 func plan(p *facts.Program, domains, cwes []string) []model.Goal {
 	specs := []model.Goal{
-		{ID: "goal_injection", Domain: "injection", Title: "注入", Brief: "SQL 与命令执行是否吃进动态数据"},
+		{ID: "goal_injection", Domain: "injection", Title: "注入", Brief: "SQL、命令执行、响应输出与反序列化是否吃进动态数据"},
 		{ID: "goal_path", Domain: "path", Title: "路径", Brief: "文件路径与压缩条目是否越出预期目录"},
-		{ID: "goal_network", Domain: "network", Title: "网络", Brief: "出站请求、重定向与服务超时"},
+		{ID: "goal_network", Domain: "network", Title: "网络", Brief: "出站请求、重定向、服务超时与跨域配置"},
 		{ID: "goal_crypto", Domain: "crypto", Title: "密码学", Brief: "弱哈希、弱随机数与 TLS 校验"},
-		{ID: "goal_secret", Domain: "secret", Title: "凭据", Brief: "源码中的密钥与令牌字面量"},
-		{ID: "goal_exposure", Domain: "exposure", Title: "暴露面", Brief: "过宽的文件权限"},
+		{ID: "goal_secret", Domain: "secret", Title: "凭据", Brief: "源码中的密钥与令牌字面量，以及日志是否带出凭据"},
+		{ID: "goal_exposure", Domain: "exposure", Title: "暴露面", Brief: "过宽的文件权限、Cookie 属性，以及敏感处理函数是否缺少鉴权"},
 		{ID: "goal_supply", Domain: "supply", Title: "供应链", Brief: "模块清单与已知漏洞声明"},
 	}
 	allowed := map[string]bool{}
@@ -628,20 +762,28 @@ func normalizeDomain(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "all", "*":
 		return "all"
-	case "injection", "sqli", "sql", "command", "cmd", "template", "orm", "xss":
+	case "injection", "sqli", "sql", "command", "cmd", "template", "orm", "xss", "deserialization":
 		return "injection"
 	case "path", "file", "archive", "traversal":
 		return "path"
-	case "network", "ssrf", "redirect", "http-client", "server":
+	case "network", "ssrf", "redirect", "http-client", "server", "cors":
 		return "network"
 	case "crypto", "hash", "cipher", "random", "tls":
 		return "crypto"
-	case "secret", "credential", "credentials":
+	case "secret", "credential", "credentials", "log-leak":
 		return "secret"
-	case "exposure", "perm", "permission":
+	case "exposure", "perm", "permission", "auth", "authz", "cookie":
 		return "exposure"
 	case "supply", "sca", "dependency":
 		return "supply"
+	case "native", "c", "cpp", "userspace":
+		return "native"
+	case "kernel", "linux", "driver", "ioctl", "windows", "xnu", "bsd":
+		return "kernel"
+	case "mobile", "android", "ios", "swift", "objc":
+		return "mobile"
+	case "script", "java", "python", "php", "javascript", "typescript", "kotlin":
+		return "script"
 	default:
 		return ""
 	}
@@ -655,13 +797,13 @@ func cweDomain(raw string) string {
 		return "injection"
 	case "22", "23", "59", "61", "200":
 		return "path"
-	case "918", "601", "400", "SSRF":
+	case "918", "601", "400", "942", "SSRF":
 		return "network"
 	case "327", "328", "295", "338", "326", "330":
 		return "crypto"
-	case "798", "259", "321":
+	case "798", "259", "321", "532":
 		return "secret"
-	case "732", "276":
+	case "732", "276", "862", "863", "306", "614", "1004":
 		return "exposure"
 	case "1395", "1104":
 		return "supply"
@@ -673,17 +815,25 @@ func cweDomain(raw string) string {
 func domainRelevant(p *facts.Program, domain string) bool {
 	switch domain {
 	case "injection":
-		return hasImport(p, "database/sql") || hasImport(p, "os/exec") || hasImport(p, "text/template") || hasImport(p, "html/template")
+		return hasImport(p, "database/sql") || hasImport(p, "os/exec") || hasImport(p, "text/template") || hasImport(p, "html/template") || hasImport(p, "net/http") || hasImport(p, "encoding/gob") || hasImport(p, "encoding/xml") || hasYAMLImport(p)
 	case "path":
 		return hasImport(p, "os") || hasImport(p, "io/ioutil") || hasImport(p, "archive/zip") || hasImport(p, "archive/tar")
 	case "network":
-		return hasImport(p, "net/http") || hasImport(p, "net")
+		return hasImport(p, "net/http") || hasImport(p, "net") || hasMarker(p, "cors-star")
 	case "crypto":
 		return hasImport(p, "crypto/md5") || hasImport(p, "crypto/sha1") || hasImport(p, "crypto/des") || hasImport(p, "crypto/rc4") || hasImport(p, "crypto/tls") || hasImport(p, "math/rand") || hasMarker(p, "tls-skip")
 	case "secret":
-		return len(p.Secrets) > 0
+		return len(p.Secrets) > 0 || hasImport(p, "log") || hasImport(p, "log/slog")
 	case "exposure":
-		return hasMarker(p, "perm-world")
+		if hasMarker(p, "perm-world") || hasMarker(p, "cookie-insecure") {
+			return true
+		}
+		for _, fn := range p.Funcs {
+			if fn.Handler {
+				return true
+			}
+		}
+		return false
 	case "supply":
 		return p.Module != "" || len(p.Requires) > 0
 	default:
@@ -695,6 +845,17 @@ func hasImport(p *facts.Program, path string) bool {
 	for i := range p.Files {
 		if p.Files[i].Imports[path] {
 			return true
+		}
+	}
+	return false
+}
+
+func hasYAMLImport(p *facts.Program) bool {
+	for i := range p.Files {
+		for path := range p.Files[i].Imports {
+			if strings.Contains(path, "yaml") {
+				return true
+			}
 		}
 	}
 	return false
@@ -721,7 +882,7 @@ func hasDomain(goals []model.Goal, domain string) bool {
 func hasNonGo(languages []string) bool {
 	for _, lang := range languages {
 		switch strings.ToLower(strings.TrimSpace(lang)) {
-		case "java", "python", "php", "javascript", "typescript":
+		case "java", "python", "php", "javascript", "typescript", "kotlin", "swift", "objc":
 			return true
 		}
 	}
@@ -737,6 +898,56 @@ func hasExternalSource(hits []facts.ExternalHit, source string) bool {
 	return false
 }
 
+func appendNativeGoals(goals []model.Goal, hits []facts.NativeHit) []model.Goal {
+	needNative, needKernel, needMobile, needScript := false, false, false, false
+	for _, hit := range hits {
+		switch hit.Domain {
+		case "kernel":
+			needKernel = true
+		case "mobile":
+			needMobile = true
+		case "script":
+			needScript = true
+		default:
+			needNative = true
+		}
+	}
+	if needNative && !hasDomain(goals, "native") {
+		goals = append(goals, model.Goal{ID: "goal_native", Domain: "native", Title: "用户态 C/C++", Brief: "无界拷贝、命令执行与格式化字符串", Status: "open"})
+	}
+	if needKernel && !hasDomain(goals, "kernel") {
+		goals = append(goals, model.Goal{ID: "goal_kernel", Domain: "kernel", Title: "操作系统内核", Brief: "Linux、Windows、XNU 与 BSD 的用户拷贝、ioctl 与驱动入口", Status: "open"})
+	}
+	if needMobile && !hasDomain(goals, "mobile") {
+		goals = append(goals, model.Goal{ID: "goal_mobile", Domain: "mobile", Title: "Android / iOS", Brief: "移动端组件导出、明文传输、备份与本地存储", Status: "open"})
+	}
+	if needScript && !hasDomain(goals, "script") {
+		goals = append(goals, model.Goal{ID: "goal_script", Domain: "script", Title: "多语言源码", Brief: "Java、Python、PHP 与 JS/TS 的命令执行、注入与反序列化", Status: "open"})
+	}
+	return goals
+}
+
+func nativeGoalID(goals []model.Goal, domain string) string {
+	if domain == "" {
+		domain = "native"
+	}
+	for _, g := range goals {
+		if g.Domain == domain {
+			return g.ID
+		}
+	}
+	return "goal_" + domain
+}
+
+func fromNative(h facts.NativeHit, goalID string) model.Hypothesis {
+	kind := "native"
+	return model.Hypothesis{
+		GoalID: goalID, RuleID: h.RuleID, Domain: h.Domain, Kind: kind, Source: "native", Status: "open",
+		Category: h.Category, Title: h.Title, Severity: h.Severity, CWE: h.CWE,
+		File: h.File, Line: h.Line, FuncName: h.Func, Sink: h.Sink, Evidence: h.Evidence, Detail: h.Evidence,
+	}
+}
+
 func fromExternal(h facts.ExternalHit, goalID string) model.Hypothesis {
 	kind := "external"
 	rule := "EXT"
@@ -745,6 +956,10 @@ func fromExternal(h facts.ExternalHit, goalID string) model.Hypothesis {
 	domain := "supply"
 	if h.Source == "govulncheck" {
 		kind = "supply"
+		rule = "CL020"
+		category = "module"
+	}
+	if h.Source == "npm-audit" || h.Source == "pip-audit" {
 		rule = "CL020"
 		category = "module"
 	}
@@ -1036,7 +1251,37 @@ func stamp(res *model.Result, started time.Time) {
 	}
 	res.Stats.DurationMS = time.Since(started).Milliseconds()
 	res.Engagement.UpdatedAt = model.Now()
+	enrichFindings(res)
 	res.ReportMarkdown = report.Markdown(res)
+}
+
+// enrichFindings 为每条发现确定性补全复现材料：复现步骤、复现脚本（pocsuite3 /
+// nuclei）、验证抓包方案与 Suricata 检测规则。只生成证据，不执行利用；引擎与目标
+// 取自任务选项，auto 依据本机可用工具决定。幂等：已存在的字段不会被覆盖。
+func enrichFindings(res *model.Result) {
+	engine := poc.Resolve(res.Engagement.Options.VerificationEngine, poc.Available())
+	target := res.Engagement.Options.VerifyTarget
+	for i := range res.Findings {
+		f := &res.Findings[i]
+		if len(f.Reproduction) == 0 {
+			f.Reproduction = poc.Reproduction(*f, target)
+		}
+		if f.PoC == nil {
+			status := "generated"
+			if engine == poc.EngineNone {
+				status = "skipped"
+			}
+			f.PoC = &model.PoC{
+				Engine:      string(engine),
+				Script:      poc.Generate(*f, engine),
+				Target:      target,
+				Status:      status,
+				GeneratedAt: model.Now(),
+				Pcap:        poc.Pcap(*f, target),
+				Suricata:    poc.Suricata(*f),
+			}
+		}
+	}
 }
 
 func complete(res *model.Result, started time.Time, onUpdate UpdateFunc) *model.Result {
@@ -1058,6 +1303,15 @@ func checkpoint(res *model.Result, started time.Time, onUpdate UpdateFunc) *mode
 	return res
 }
 
+func semgrepUnavailable(note string) bool {
+	for _, marker := range []string{"执行失败", "超时", "未安装", "解析不完整", "没有返回"} {
+		if strings.Contains(note, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func unsupported(res *model.Result, msg string, onUpdate UpdateFunc) (*model.Result, error) {
 	res.Engagement.Status = "unsupported"
 	res.Engagement.Stage = "extract"
@@ -1065,7 +1319,7 @@ func unsupported(res *model.Result, msg string, onUpdate UpdateFunc) (*model.Res
 	res.Engagement.UpdatedAt = model.Now()
 	addEvent(res, "extractor", "extract", "unsupported", msg)
 	publish(res, onUpdate)
-	return res, fmt.Errorf("%s", msg)
+	return res, errors.New(msg)
 }
 
 func fail(res *model.Result, err error, onUpdate UpdateFunc) *model.Result {

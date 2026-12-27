@@ -87,6 +87,22 @@ func TestRenderHTMLEscapesTitle(t *testing.T) {
 	}
 }
 
+func TestEPSSBoundsAndSource(t *testing.T) {
+	fr, ok := Finding(testResult(), "f1")
+	if !ok {
+		t.Fatal("f1 should be found")
+	}
+	if fr.EPSS.Source != "canglong-estimate" {
+		t.Fatalf("EPSS source = %q, want canglong-estimate", fr.EPSS.Source)
+	}
+	if fr.EPSS.Score <= 0 || fr.EPSS.Score > 0.95 {
+		t.Fatalf("EPSS score = %v, want 0..0.95", fr.EPSS.Score)
+	}
+	if fr.EPSS.Percentile <= 0 || fr.EPSS.Percentile > 1 {
+		t.Fatalf("EPSS percentile = %v, want 0..1", fr.EPSS.Percentile)
+	}
+}
+
 func TestCodeContextRejectsTraversal(t *testing.T) {
 	got := codeContext(".", "../../../etc/passwd", 1)
 	if len(got) != 0 {

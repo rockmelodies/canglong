@@ -25,6 +25,11 @@ var (
 // 避免把 fmt.Sprintf("... %s", filepath.Base(x)+y) 这类外层格式化误判成安全。
 func sanitizerOf(text string) string {
 	t := strings.TrimSpace(text)
+	for _, wrap := range []string{"[]byte(", "string("} {
+		if strings.HasPrefix(t, wrap) && strings.HasSuffix(t, ")") {
+			t = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, wrap), ")"))
+		}
+	}
 	switch {
 	case strings.HasPrefix(t, "strconv.Atoi(") ||
 		strings.HasPrefix(t, "strconv.Itoa(") ||
@@ -121,6 +126,8 @@ func Extract(ctx context.Context, root string, opt Options) (*Program, error) {
 		}
 	}
 	readModule(prog)
+	readManifests(prog)
+	prog.indexLocalPackages()
 	propagate(prog)
 	markReachable(prog)
 	return prog, nil
@@ -224,10 +231,12 @@ func parsePath(ctx context.Context, prog *Program, fset *token.FileSet, root, pa
 		b.imports[local] = pth
 	}
 	impSet := map[string]bool{}
-	for _, pth := range b.imports {
+	aliases := map[string]string{}
+	for local, pth := range b.imports {
 		impSet[pth] = true
+		aliases[local] = pth
 	}
-	prog.Files = append(prog.Files, File{Path: b.file, Pkg: b.pkg, Imports: impSet})
+	prog.Files = append(prog.Files, File{Path: b.file, Pkg: b.pkg, Imports: impSet, Aliases: aliases})
 	for _, decl := range f.Decls {
 		gd, ok := decl.(*ast.GenDecl)
 		if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
@@ -306,7 +315,9 @@ func (b *builder) consumeFunc(fn *ast.FuncDecl) {
 			strings.Contains(f.Params[1].Type, "Request") {
 			f.Handler = true
 			f.Params[1].Source = true
+			f.Params[1].SourceKind = "http"
 		}
+		markEntry(&f)
 	}
 	b.fn = &f
 	b.fnConsts = map[string]bool{}
@@ -347,6 +358,7 @@ func (b *builder) consumeFunc(fn *ast.FuncDecl) {
 			b.addCall(st)
 		case *ast.CompositeLit:
 			b.addServer(st)
+			b.addCookie(st)
 		case *ast.KeyValueExpr:
 			b.addSkipVerify(st)
 			b.addFieldSecret(st)
@@ -380,18 +392,19 @@ func (b *builder) addAssign(st *ast.AssignStmt) {
 			delete(b.fnConsts, name)
 		}
 		text := b.expr(rhs)
-		local, recv, sel := callTarget(rhs, b.imports)
+		local, recv, sel, pkgPath := callTarget(rhs, b.imports)
 		san := sanitizerOf(text)
 		b.prog.Flows = append(b.prog.Flows, Flow{
 			FuncID:    b.fn.ID,
 			Lhs:       []string{name},
 			RhsIdents: identsOf(rhs),
-			Source: isSourceExpr(text), SourceKind: sourceKind(text),
+			Source:    isSourceExpr(text), SourceKind: sourceKind(text),
 			Sanitized: san != "",
 			Sanitizer: san,
 			CallLocal: local,
 			CallRecv:  recv,
 			CallSel:   sel,
+			CallPkg:   pkgPath,
 		})
 		b.maybeSecret(name, rhs, b.line(st), b.fn.ID)
 	}
@@ -408,7 +421,7 @@ func (b *builder) addRange(st *ast.RangeStmt) {
 		FuncID:    b.fn.ID,
 		Lhs:       []string{id.Name},
 		RhsIdents: identsOf(st.X),
-		Source: isSourceExpr(text), SourceKind: sourceKind(text),
+		Source:    isSourceExpr(text), SourceKind: sourceKind(text),
 		Sanitized: san != "",
 		Sanitizer: san,
 	})
@@ -417,17 +430,18 @@ func (b *builder) addRange(st *ast.RangeStmt) {
 func (b *builder) addReturn(st *ast.ReturnStmt) {
 	for _, r := range st.Results {
 		text := b.expr(r)
-		local, recv, sel := callTarget(r, b.imports)
+		local, recv, sel, pkgPath := callTarget(r, b.imports)
 		san := sanitizerOf(text)
 		b.prog.Returns = append(b.prog.Returns, Return{
-			FuncID:    b.fn.ID,
-			Idents:    identsOf(r),
+			FuncID: b.fn.ID,
+			Idents: identsOf(r),
 			Source: isSourceExpr(text), SourceKind: sourceKind(text),
 			Sanitized: san != "",
 			Sanitizer: san,
 			CallLocal: local,
 			CallRecv:  recv,
 			CallSel:   sel,
+			CallPkg:   pkgPath,
 		})
 	}
 }
@@ -444,19 +458,20 @@ func (b *builder) addLocalVar(st *ast.GenDecl) {
 			}
 			val := vs.Values[i]
 			text := b.expr(val)
-			local, recv, sel := callTarget(val, b.imports)
+			local, recv, sel, pkgPath := callTarget(val, b.imports)
 			san := sanitizerOf(text)
 			b.maybeSecret(name.Name, val, b.line(name), b.fn.ID)
 			b.prog.Flows = append(b.prog.Flows, Flow{
 				FuncID:    b.fn.ID,
 				Lhs:       []string{name.Name},
 				RhsIdents: identsOf(val),
-				Source: isSourceExpr(text), SourceKind: sourceKind(text),
+				Source:    isSourceExpr(text), SourceKind: sourceKind(text),
 				Sanitized: san != "",
 				Sanitizer: san,
 				CallLocal: local,
 				CallRecv:  recv,
 				CallSel:   sel,
+				CallPkg:   pkgPath,
 			})
 		}
 	}
@@ -481,7 +496,8 @@ func (b *builder) addCall(call *ast.CallExpr) {
 		c.Args = append(c.Args, a)
 	}
 	b.classifySurface(&c)
-	if c.Category != "" || local != "" || interesting(sel, pkgPath) {
+	b.maybeCORS(&c)
+	if c.Category != "" || local != "" || pkgPath != "" || interesting(sel, pkgPath) {
 		b.prog.Calls = append(b.prog.Calls, c)
 	}
 	b.maybePerm(call, pkgPath, sel)
@@ -531,6 +547,12 @@ func (b *builder) callSurface(c *Call) (domain, category string, indexes []int, 
 		return "network", "http-client", httpArgIndexes(c), false
 	case isRedirectCall(c):
 		return "network", "redirect", []int{2}, false
+	case isXSSCall(c, b.fn):
+		return "injection", "xss", xssArgIndexes(c), false
+	case isDeserCall(c, b):
+		return "injection", "deserialization", deserArgIndexes(c), false
+	case isLogCall(c):
+		return "secret", "log-leak", logArgIndexes(c), false
 	case pkg == "net/http" && (sel == "ListenAndServe" || sel == "ListenAndServeTLS"):
 		return "network", "server", nil, true
 	case pkg == "crypto/md5" || pkg == "crypto/sha1":
@@ -766,6 +788,66 @@ func (b *builder) addServer(lit *ast.CompositeLit) {
 	b.marker("server-timeout", b.line(lit), b.snippet(lit.Pos()))
 }
 
+func (b *builder) addCookie(lit *ast.CompositeLit) {
+	name := typeName(lit.Type)
+	if name != "Cookie" && name != "http.Cookie" {
+		return
+	}
+	if !b.fileHasImport("net/http") {
+		return
+	}
+	httpOnly, secure := false, false
+	seenHTTPOnly, seenSecure := false, false
+	unknownHTTPOnly, unknownSecure := false, false
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		id, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		switch id.Name {
+		case "HttpOnly":
+			seenHTTPOnly = true
+			if v, ok := kv.Value.(*ast.Ident); ok {
+				httpOnly = v.Name == "true"
+			} else {
+				unknownHTTPOnly = true
+			}
+		case "Secure":
+			seenSecure = true
+			if v, ok := kv.Value.(*ast.Ident); ok {
+				secure = v.Name == "true"
+			} else {
+				unknownSecure = true
+			}
+		}
+	}
+	missingHTTPOnly := !unknownHTTPOnly && (!seenHTTPOnly || !httpOnly)
+	missingSecure := !unknownSecure && (!seenSecure || !secure)
+	if !missingHTTPOnly && !missingSecure {
+		return
+	}
+	b.marker("cookie-insecure", b.line(lit), b.snippet(lit.Pos()))
+}
+
+func (b *builder) maybeCORS(c *Call) {
+	if c.Sel != "Set" && c.Sel != "Add" {
+		return
+	}
+	if len(c.Args) < 2 {
+		return
+	}
+	key := strings.ToLower(strings.Trim(c.Args[0].Text, `"'`))
+	val := strings.TrimSpace(strings.Trim(c.Args[1].Text, `"'`))
+	if key != "access-control-allow-origin" || val != "*" {
+		return
+	}
+	b.marker("cors-star", c.Line, c.Evidence)
+}
+
 func (b *builder) addSkipVerify(kv *ast.KeyValueExpr) {
 	id, ok := kv.Key.(*ast.Ident)
 	if !ok || id.Name != "InsecureSkipVerify" {
@@ -802,6 +884,10 @@ func markerSurface(kind string) (domain, category string, ok bool) {
 		return "network", "server", true
 	case "tls-skip":
 		return "crypto", "tls", true
+	case "cookie-insecure":
+		return "exposure", "cookie", true
+	case "cors-star":
+		return "network", "cors", true
 	default:
 		return "", "", false
 	}
@@ -928,6 +1014,79 @@ func (b *builder) classify(e ast.Expr) Arg {
 	return Arg{Kind: kind, Text: text, Idents: identsOf(e), Sanitized: san != "", Sanitizer: san, SourceKind: sourceKind(text)}
 }
 
+func markEntry(f *Func) {
+	switch f.Name {
+	case "Consume", "HandleMessage", "OnMessage", "ProcessMessage":
+		f.Entry = true
+	}
+	hasCtx, reqIdx := false, -1
+	for i, p := range f.Params {
+		if strings.Contains(p.Type, "context.Context") {
+			hasCtx = true
+			continue
+		}
+		if reqIdx < 0 && p.Name != "" {
+			reqIdx = i
+		}
+	}
+	short := f.Name
+	if i := strings.LastIndex(short, "."); i >= 0 {
+		short = short[i+1:]
+	}
+	exported := short != "" && short[0] >= 'A' && short[0] <= 'Z'
+	if hasCtx && reqIdx >= 0 && exported {
+		f.Entry = true
+		kind := "rpc"
+		if strings.Contains(f.Params[reqIdx].Type, "Message") {
+			kind = "message"
+		}
+		f.Params[reqIdx].Source = true
+		f.Params[reqIdx].SourceKind = kind
+	}
+	if f.Entry {
+		for i := range f.Params {
+			if f.Params[i].Name != "" && !strings.Contains(f.Params[i].Type, "context.Context") {
+				f.Params[i].Source = true
+				if f.Params[i].SourceKind == "" {
+					f.Params[i].SourceKind = "message"
+				}
+			}
+		}
+	}
+}
+
+func isXSSCall(c *Call, fn *Func) bool {
+	if fn == nil || !fn.Handler {
+		return false
+	}
+	switch c.Sel {
+	case "Write", "WriteString":
+		return c.PkgPath == "" || c.PkgPath == "io" || c.PkgPath == "net/http"
+	case "Fprintf", "Fprint", "Fprintln":
+		return c.PkgPath == "fmt"
+	default:
+		return false
+	}
+}
+
+func xssArgIndexes(c *Call) []int {
+	switch c.Sel {
+	case "WriteString":
+		if c.PkgPath == "io" {
+			return []int{1}
+		}
+		return []int{0}
+	case "Fprintf", "Fprint", "Fprintln":
+		var idx []int
+		for i := 1; i < len(c.Args); i++ {
+			idx = append(idx, i)
+		}
+		return idx
+	default:
+		return []int{0}
+	}
+}
+
 func sprintfConst(b *builder, call *ast.CallExpr) bool {
 	if len(call.Args) == 0 {
 		return false
@@ -1029,7 +1188,7 @@ func resolveFun(e ast.Expr, imports map[string]string) (sel, pkgPath, recv, loca
 }
 
 // callTarget 提取赋值或 return 右侧的直接调用目标，供返回值污点摘要使用。
-func callTarget(e ast.Expr, imports map[string]string) (local, recv, sel string) {
+func callTarget(e ast.Expr, imports map[string]string) (local, recv, sel, pkgPath string) {
 	for {
 		paren, ok := e.(*ast.ParenExpr)
 		if !ok {
@@ -1039,10 +1198,10 @@ func callTarget(e ast.Expr, imports map[string]string) (local, recv, sel string)
 	}
 	call, ok := e.(*ast.CallExpr)
 	if !ok {
-		return "", "", ""
+		return "", "", "", ""
 	}
-	s, _, r, l := resolveFun(call.Fun, imports)
-	return l, r, s
+	s, p, r, l := resolveFun(call.Fun, imports)
+	return l, r, s, p
 }
 
 func interesting(sel, pkg string) bool {
@@ -1077,15 +1236,78 @@ func interesting(sel, pkg string) bool {
 		case "Parse", "ParseFiles", "Execute", "ExecuteTemplate":
 			return true
 		}
+	case "encoding/gob", "encoding/xml", "encoding/json":
+		return sel == "NewDecoder" || sel == "Decode" || sel == "Unmarshal"
+	case "log", "log/slog":
+		return true
+	}
+	if isYAMLPath(pkg) {
+		return sel == "Unmarshal" || sel == "NewDecoder" || sel == "Decode"
 	}
 	switch sel {
 	case "Query", "QueryContext", "QueryRow", "QueryRowContext", "Exec", "ExecContext",
 		"Prepare", "PrepareContext", "Raw", "Where", "Order",
-		"HandleFunc", "Handle", "GET", "POST", "PUT", "DELETE", "PATCH":
+		"HandleFunc", "Handle", "GET", "POST", "PUT", "DELETE", "PATCH",
+		"Set", "Add", "Printf", "Println", "Print", "Error", "Info", "Warn", "Debug":
 		return true
 	default:
 		return false
 	}
+}
+
+func isYAMLPath(pkg string) bool {
+	return strings.Contains(pkg, "yaml")
+}
+
+func isDeserCall(c *Call, b *builder) bool {
+	switch {
+	case c.PkgPath == "encoding/gob" && (c.Sel == "NewDecoder" || c.Sel == "Decode"):
+		return true
+	case isYAMLPath(c.PkgPath) && (c.Sel == "Unmarshal" || c.Sel == "NewDecoder" || c.Sel == "Decode"):
+		return true
+	case c.PkgPath == "encoding/xml" && (c.Sel == "Unmarshal" || c.Sel == "NewDecoder"):
+		return true
+	case c.Sel == "Decode" && c.PkgPath == "" && (b.fileHasImport("encoding/gob") || yamlImported(b)):
+		return true
+	default:
+		return false
+	}
+}
+
+func yamlImported(b *builder) bool {
+	for _, pth := range b.imports {
+		if isYAMLPath(pth) {
+			return true
+		}
+	}
+	return false
+}
+
+func deserArgIndexes(c *Call) []int {
+	if c.Sel == "NewDecoder" || c.Sel == "Unmarshal" {
+		return []int{0}
+	}
+	return nil
+}
+
+func isLogCall(c *Call) bool {
+	switch c.PkgPath {
+	case "log", "log/slog":
+		switch c.Sel {
+		case "Print", "Printf", "Println", "Fatal", "Fatalf", "Fatalln", "Panic", "Panicf", "Panicln",
+			"Error", "Info", "Warn", "Debug", "Log":
+			return true
+		}
+	}
+	return false
+}
+
+func logArgIndexes(c *Call) []int {
+	var idx []int
+	for i := range c.Args {
+		idx = append(idx, i)
+	}
+	return idx
 }
 
 func worldWritable(e ast.Expr) bool {

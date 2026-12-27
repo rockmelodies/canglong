@@ -2,6 +2,7 @@ package report
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,6 +61,7 @@ func Build(res *model.Result) Report {
 		fr := FindingReport{
 			Finding: f,
 			CVSS:    cvssFor(f),
+			EPSS:    epssFor(f),
 			Code:    codeContext(root, f.File, f.Line),
 			Path:    taintPath(f),
 			Patch:   suggestPatch(f),
@@ -110,6 +112,7 @@ func Finding(res *model.Result, id string) (FindingReport, bool) {
 		return FindingReport{
 			Finding: f,
 			CVSS:    cvssFor(f),
+			EPSS:    epssFor(f),
 			Code:    codeContext(res.Engagement.Target, f.File, f.Line),
 			Path:    taintPath(f),
 			Patch:   suggestPatch(f),
@@ -138,6 +141,26 @@ func cvssFor(f model.Finding) CVSS {
 		c.Vector = ""
 	}
 	return c
+}
+
+// epssFor 给出确定性的离线 EPSS 估计。基础概率按严重度取，再按 CWE 的常见
+// 野外利用程度做乘性调整；分位由概率经单调映射得到。Source 标记为 estimate，
+// 与官方 FIRST.org 查询区分开，避免把估计误当成权威数据。
+func epssFor(f model.Finding) EPSS {
+	base := map[string]float64{"critical": 0.55, "high": 0.30, "medium": 0.09, "low": 0.02, "info": 0.002}[f.Severity]
+	switch strings.ToUpper(f.CWE) {
+	case "CWE-89", "CWE-78", "CWE-77", "CWE-94", "CWE-79", "CWE-918", "CWE-502", "CWE-22", "CWE-287", "CWE-306":
+		base *= 1.4
+	case "CWE-601", "CWE-200", "CWE-295", "CWE-327", "CWE-328", "CWE-732":
+		base *= 0.8
+	}
+	base = math.Max(0.0001, math.Min(0.95, base))
+	percentile := 1 - math.Pow(1-base, 1.8)
+	return EPSS{
+		Score:      math.Round(base*10000) / 10000,
+		Percentile: math.Round(percentile*1000) / 1000,
+		Source:     "canglong-estimate",
+	}
 }
 
 func codeContext(root, rel string, line int) []CodeLine {

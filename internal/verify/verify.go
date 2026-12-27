@@ -33,12 +33,83 @@ func Verify(p *facts.Program, h model.Hypothesis) model.Verdict {
 		return heuristic(p, h, v)
 	case "structural":
 		return structural(p, h, v)
+	case "native":
+		return native(p, h, v)
 	default:
 		return taint(p, h, v)
 	}
 }
 
+func native(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict {
+	root := ""
+	if p != nil {
+		root = p.Root
+	}
+	ok, confirmed, reason := facts.RecheckNative(root, facts.NativeHit{
+		RuleID: h.RuleID, File: h.File, Line: h.Line, Func: h.FuncName, Sink: h.Sink,
+	})
+	if !ok {
+		v.Status = "rejected"
+		v.Confidence = "high"
+		v.Trace = []string{reason + "，驳回"}
+		return v
+	}
+	v.Reachable = true
+	if confirmed {
+		v.Status = "confirmed"
+		v.Confidence = "high"
+		v.Trace = []string{reason + "。这是源码结构复核，不是利用证明"}
+		return v
+	}
+	v.Status = "likely"
+	v.Confidence = "medium"
+	v.Trace = []string{reason}
+	if h.Evidence != "" {
+		v.Trace = append(v.Trace, "证据: "+h.Evidence)
+	}
+	return v
+}
+
+func verifyAuthGap(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict {
+	fn := p.FuncByID(h.FuncID)
+	if fn == nil || !fn.Handler {
+		v.Status = "rejected"
+		v.Confidence = "high"
+		v.Trace = []string{"找不到对应的 HTTP 处理函数，驳回"}
+		return v
+	}
+	v.Reachable = fn.Reachable
+	if !fn.Reachable {
+		v.Status = "rejected"
+		v.Confidence = "high"
+		v.Trace = []string{"处理函数从入口不可达，驳回"}
+		return v
+	}
+	for i := range p.Calls {
+		c := &p.Calls[i]
+		if c.FuncID != fn.ID {
+			continue
+		}
+		text := strings.ToLower(c.Sel + " " + c.Evidence + " " + c.LocalCallee)
+		for _, key := range []string{"authorization", "authenticate", "authorize", "session", "jwt", "middleware", "requireauth", "checkauth"} {
+			if strings.Contains(text, key) {
+				v.Status = "rejected"
+				v.Confidence = "high"
+				v.Trace = []string{"处理函数里看到了鉴权相关调用，驳回"}
+				return v
+			}
+		}
+	}
+	v.Status = "likely"
+	v.Confidence = "low"
+	v.Trace = []string{"敏感处理函数可达，但没有看到鉴权信号。这是启发式结果，不能单独确认"}
+	return v
+}
+
 func heuristic(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict {
+	if h.RuleID == "CL016" {
+		return verifyAuthGap(p, h, v)
+	}
 	call := p.FindCall(h.File, h.Line, h.Sink, h.FuncID)
 	if call == nil {
 		v.Status = "rejected"
@@ -104,7 +175,7 @@ func structural(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Ver
 		}
 		return v
 	}
-	if h.Sink == "tls-skip" || h.Sink == "perm-world" || h.Sink == "server-timeout" {
+	if h.Sink == "tls-skip" || h.Sink == "perm-world" || h.Sink == "server-timeout" || h.Sink == "cookie-insecure" || h.Sink == "cors-star" {
 		if !hasMarker(p, h) {
 			v.Status = "rejected"
 			v.Confidence = "high"
@@ -176,7 +247,7 @@ func taint(p *facts.Program, h model.Hypothesis, v model.Verdict) model.Verdict 
 		}
 	}
 	v.SourceKind = sourceKind
-	v.ExternalEntry = sourceKind == "http" || sourceKind == "cli" || sourceKind == "env"
+	v.ExternalEntry = sourceKind == "http" || sourceKind == "cli" || sourceKind == "env" || sourceKind == "rpc" || sourceKind == "message"
 	if hot && !uncovered && len(sanitizers) > 0 {
 		v.Status = "rejected"
 		v.Confidence = "high"
@@ -318,7 +389,7 @@ func sanitizerCovers(ruleID, sanitizer string) string {
 		if sanitizer == "filepath.Base" {
 			return sanitizer
 		}
-	case "CL013":
+	case "CL013", "CL015":
 		if sanitizer == "html.EscapeString" {
 			return sanitizer
 		}

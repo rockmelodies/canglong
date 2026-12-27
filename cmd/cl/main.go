@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/canglong/canglong/internal/agents"
@@ -99,6 +101,10 @@ func cmdServe(args []string) int {
 	router := reason.NewRouter(reg, meter, fallback)
 	registry := bus.NewRegistry()
 	registry.Register(bus.NewLocalWorker())
+	registry.Register(bus.NewBlackboxWorker())
+	registry.Register(bus.NewReverseWorker())
+	registry.Register(bus.NewPwnWorker())
+	registry.Register(bus.NewAgentVulnWorker())
 	if image := os.Getenv("CANGLONG_SANDBOX_IMAGE"); image != "" {
 		registry.Register(bus.NewSandboxWorker(image))
 	}
@@ -131,7 +137,9 @@ func cmdServe(args []string) int {
 		srv.SetEvolution(evo)
 	}
 	fmt.Printf("%s %s 正在监听 http://%s\n", version.Product, version.Version, *addr)
-	if err := srv.Listen(*addr); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := srv.Listen(ctx, *addr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}

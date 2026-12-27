@@ -109,7 +109,9 @@ func sarifLevel(severity string) string {
 }
 
 var htmlTemplate = template.Must(template.New("report").Funcs(template.FuncMap{
-	"pct": func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
+	"pct":  func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
+	"epss": func(v float64) string { return fmt.Sprintf("%.2f%%", v*100) },
+	"cvss": func(v float64) string { return fmt.Sprintf("%.1f", v) },
 }).Parse(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>{{.Engagement.Name}} · 审计报告</title>
 <style>
@@ -139,9 +141,21 @@ pre.code .hit{background:rgba(255,159,67,.18);display:block}pre.code span{displa
 <h2>发现</h2>{{range .Findings}}
 <div class="card"><h3><span class="sev {{.Finding.Severity}}">{{.Finding.Severity}}</span>{{.Finding.Title}}</h3>
 <p class="muted">{{.Finding.RuleID}} · {{.Finding.CWE}} · {{.Finding.File}}:{{.Finding.Line}} · {{.Finding.Function}}</p>
+<div class="grid" style="margin-top:8px">
+<div class="card stat"><span>CVSS</span><b>{{cvss .CVSS.Score}}</b><span class="muted">{{.CVSS.Vector}}</span></div>
+<div class="card stat"><span>EPSS 概率</span><b>{{epss .EPSS.Score}}</b><span class="muted">分位 {{epss .EPSS.Percentile}} · {{.EPSS.Source}}</span></div>
+</div>
 {{if .Path}}<h4>污点路径</h4><div class="path">{{range .Path}}<span><b>{{.Kind}}</b> {{.Text}}</span>{{end}}</div>{{end}}
-{{if .Code}}<pre class="code">{{range .Code}}<span{{if .Hit}} class="hit"{{end}}><span class="ln">{{.Number}}</span>{{.Text}}</span>{{end}}</pre>{{end}}
+{{if .Code}}<h4>代码上下文</h4><pre class="code">{{range .Code}}<span{{if .Hit}} class="hit"{{end}}><span class="ln">{{.Number}}</span>{{.Text}}</span>{{end}}</pre>{{end}}
 {{if .Patch}}<h4>修复示例</h4><pre class="code">{{.Patch}}</pre>{{end}}
+{{if .Finding.Reproduction}}<h4>复现过程</h4><ol>{{range .Finding.Reproduction}}<li>{{.}}</li>{{end}}</ol>{{end}}
+{{if .Finding.PoC}}{{if .Finding.PoC.Script}}<h4>复现 PoC（{{.Finding.PoC.Engine}}）</h4><pre class="code">{{.Finding.PoC.Script}}</pre>{{end}}
+{{if .Finding.PoC.Target}}<p class="muted">验证目标：{{.Finding.PoC.Target}} · 状态：{{.Finding.PoC.Status}}{{if .Finding.PoC.Verified}} · 已验证{{end}}</p>{{end}}
+{{if .Finding.PoC.Output}}<h4>验证输出</h4><pre class="code">{{.Finding.PoC.Output}}</pre>{{end}}
+{{if .Finding.PoC.Screenshot}}<p class="muted">复现截图：{{.Finding.PoC.Screenshot}}</p>{{end}}
+{{if .Finding.PoC.Pcap}}<h4>验证抓包（pcap）</h4><pre class="code">{{.Finding.PoC.Pcap}}</pre>{{end}}
+{{if .Finding.PoC.Suricata}}<h4>Suricata 检测规则</h4><pre class="code">{{range .Finding.PoC.Suricata}}{{.}}
+{{end}}</pre>{{end}}{{end}}
 <p class="muted">{{.Finding.Remediation}}</p></div>{{end}}
 </div></body></html>`))
 

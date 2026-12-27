@@ -14,13 +14,17 @@ import (
 // domainCategories 是一个安全域需要交代的汇点类别。类别越细，
 // “没有发现问题”和“根本没有检查”之间的区别就越清楚。
 var domainCategories = map[string][]string{
-	"injection": {"sql", "orm", "command", "template"},
+	"injection": {"sql", "orm", "command", "template", "xss", "deserialization"},
+	"exposure":  {"perm", "auth", "cookie"},
 	"path":      {"file", "archive"},
-	"network":   {"http-client", "redirect", "server"},
+	"network":   {"http-client", "redirect", "server", "cors"},
 	"crypto":    {"hash", "cipher", "random", "tls"},
-	"secret":    {"secret"},
-	"exposure":  {"perm"},
+	"secret":    {"secret", "log-leak"},
 	"supply":    {"module"},
+	"native":    {"bounds", "command", "format"},
+	"kernel":    {"copy-user", "alloc", "ioctl", "deserialization", "lifetime"},
+	"mobile":    {"ipc", "storage", "network", "webview", "injection", "command", "exposure"},
+	"script":    {"command", "sql", "deserialization", "eval", "xss", "file", "xxe"},
 }
 
 type counts struct {

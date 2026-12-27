@@ -19,7 +19,7 @@ func (w *LocalWorker) ID() string           { return "local" }
 func (w *LocalWorker) Name() string         { return "本地确定性引擎" }
 func (w *LocalWorker) Kind() string         { return "local" }
 func (w *LocalWorker) Capabilities() []string {
-	return []string{"go:ast", "go:facts", "go:sniff", "go:govulncheck", "go:gosec", "local:deterministic"}
+	return []string{"go:ast", "go:facts", "go:sniff", "go:govulncheck", "go:gosec", "local:deterministic", "cap:whitebox"}
 }
 
 func (w *LocalWorker) Health(context.Context) Health {

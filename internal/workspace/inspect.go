@@ -30,6 +30,8 @@ var buildFileNames = map[string]bool{
 	"requirements.txt": true, "pyproject.toml": true, "setup.py": true,
 	"composer.json": true, "composer.lock": true, "Dockerfile": true,
 	"docker-compose.yml": true, "docker-compose.yaml": true,
+	"Makefile": true, "CMakeLists.txt": true, "Kconfig": true, "Kbuild": true,
+	"AndroidManifest.xml": true, "Info.plist": true,
 }
 
 // Inspect performs the pre-flight language, build and framework detection.
@@ -40,12 +42,25 @@ func Inspect(root string) (Inspection, error) {
 	}
 	if !info.IsDir() {
 		profile := Profile{}
-		if strings.HasSuffix(strings.ToLower(root), ".go") {
+		lower := strings.ToLower(root)
+		switch {
+		case strings.HasSuffix(lower, ".go"):
 			profile.Languages = []string{"go"}
 			profile.GoFiles = 1
 			profile.Supported = true
-		} else {
-			profile.Reason = "当前事实层只解析 Go 源码"
+		case strings.HasSuffix(lower, ".c") || strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".cc") || strings.HasSuffix(lower, ".cpp"):
+			profile.Languages = []string{"c"}
+			profile.CFiles = 1
+			profile.Supported = true
+		case strings.HasSuffix(lower, ".kt") || strings.HasSuffix(lower, ".swift") || strings.HasSuffix(lower, ".m") || strings.HasSuffix(lower, ".mm") || strings.HasSuffix(lower, "androidmanifest.xml") || strings.HasSuffix(lower, "info.plist"):
+			profile.Languages = []string{"mobile"}
+			profile.MobileFiles = 1
+			profile.Supported = true
+		case strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".py") || strings.HasSuffix(lower, ".php") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".ts"):
+			profile.Languages = []string{"script"}
+			profile.Supported = true
+		default:
+			profile.Reason = "当前可分析 Go、C/C++、Android、iOS、Java、Python、PHP 与 JS/TS 源码"
 		}
 		return Inspection{Profile: profile, Tree: []TreeNode{{Name: filepath.Base(root), Path: filepath.Base(root), Type: "file", Size: info.Size()}}}, nil
 	}
@@ -56,10 +71,11 @@ func Inspect(root string) (Inspection, error) {
 	profile := Profile{
 		Languages: sniffed.Languages, GoFiles: sniffed.GoFiles, JavaFiles: sniffed.JavaFiles,
 		PyFiles: sniffed.PyFiles, PHPFiles: sniffed.PHPFiles, JSFiles: sniffed.JSFiles,
+		CFiles: sniffed.CFiles, MobileFiles: sniffed.MobileFiles, NativeOS: sniffed.NativeOS,
 	}
-	profile.Supported = profile.GoFiles > 0 || (len(profile.Languages) > 0 && semgrep.Available())
+	profile.Supported = profile.GoFiles > 0 || profile.CFiles > 0 || profile.MobileFiles > 0 || sniffed.HasMobile() || sniffed.HasScript() || (len(profile.Languages) > 0 && semgrep.Available())
 	if !profile.Supported {
-		profile.Reason = "当前事实层只解析 Go；未安装 semgrep，无法分析 " + strings.Join(profile.Languages, "、")
+		profile.Reason = "当前可分析 Go、C/C++、Android、iOS、Java、Python、PHP 与 JS/TS；无法分析 " + strings.Join(profile.Languages, "、")
 		if len(profile.Languages) == 0 {
 			profile.Reason = "目录里没有识别到可分析的源码"
 		}

@@ -1,6 +1,10 @@
 package facts
 
-import "strings"
+import (
+	"path"
+	"path/filepath"
+	"strings"
+)
 
 // Program 是一次扫描得到的程序事实。规则与验证器只读这份结构，不再回看对话。
 type Program struct {
@@ -16,18 +20,22 @@ type Program struct {
 	Secrets  []Secret
 	Surfaces []Surface
 	Notes    []string
+
+	pkgByImport map[string]string
 }
 
 type File struct {
 	Path    string
 	Pkg     string
 	Imports map[string]bool
+	Aliases map[string]string
 }
 
 type Param struct {
-	Name   string
-	Type   string
-	Source bool
+	Name       string
+	Type       string
+	Source     bool
+	SourceKind string
 }
 
 type Func struct {
@@ -37,6 +45,7 @@ type Func struct {
 	File           string
 	Line           int
 	Handler        bool
+	Entry          bool
 	Sensitive      bool
 	Reachable      bool
 	ReturnsTainted bool
@@ -81,6 +90,7 @@ type Flow struct {
 	CallLocal  string
 	CallRecv   string
 	CallSel    string
+	CallPkg    string
 }
 
 // Return 记录 return 表达式，供函数返回值污点摘要使用。
@@ -94,6 +104,7 @@ type Return struct {
 	CallLocal  string
 	CallRecv   string
 	CallSel    string
+	CallPkg    string
 }
 
 // Surface 是一个可能接收外部数据的汇点位置，覆盖账本用它和假设数量对账。
@@ -205,13 +216,63 @@ func (p *Program) LookupMethod(pkg, recv, name string) *Func {
 
 // Callee 解析一次本地调用的目标函数；本包普通函数优先，其次按方法名匹配。
 func (p *Program) Callee(pkg, local, recv, sel string) *Func {
+	return p.Resolve(pkg, local, recv, sel, "")
+}
+
+// Resolve 在本包之外，再按导入路径查找本模块里的跨包函数。
+func (p *Program) Resolve(pkg, local, recv, sel, pkgPath string) *Func {
 	if local != "" {
 		return p.Lookup(pkg, local)
+	}
+	if pkgPath != "" && sel != "" {
+		if fn := p.LookupImport(pkgPath, sel); fn != nil {
+			return fn
+		}
 	}
 	if recv != "" && sel != "" {
 		return p.LookupMethod(pkg, recv, sel)
 	}
 	return nil
+}
+
+// LookupImport 按导入路径查找本模块函数，避免不同目录下的同名包互相干扰。
+func (p *Program) LookupImport(importPath, name string) *Func {
+	if importPath == "" || name == "" {
+		return nil
+	}
+	if p.pkgByImport != nil {
+		if _, ok := p.pkgByImport[importPath]; !ok {
+			return nil
+		}
+	}
+	for i := range p.Funcs {
+		fn := &p.Funcs[i]
+		if fn.Name == name && p.importPathOf(fn.File) == importPath {
+			return fn
+		}
+	}
+	return nil
+}
+
+func (p *Program) indexLocalPackages() {
+	p.pkgByImport = map[string]string{}
+	for i := range p.Files {
+		f := &p.Files[i]
+		if ip := p.importPathOf(f.Path); ip != "" {
+			p.pkgByImport[ip] = f.Pkg
+		}
+	}
+}
+
+func (p *Program) importPathOf(file string) string {
+	if p.Module == "" || file == "" {
+		return ""
+	}
+	dir := path.Dir(filepath.ToSlash(file))
+	if dir == "." || dir == "" {
+		return p.Module
+	}
+	return p.Module + "/" + dir
 }
 
 func (p *Program) FindCall(file string, line int, sel, funcID string) *Call {
